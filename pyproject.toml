@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dlthub-start"
-version = "0.10.9"
+version = "0.11.0"
 description = "Create a dltHub workspace with `dlthub init`, add the sample pipeline, log in, connect a playground and hand off to your coding agent."
 readme = "README.md"
 requires-python = ">=3.11"
