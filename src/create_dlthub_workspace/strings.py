@@ -27,12 +27,13 @@ from . import config
 
 # Prompts ---------------------------------------------------------------
 PROMPT_AGENT_HEADER = (
-    "\n[bold]Claude/Cursor/Codex-native dlt pipeline building with dltHub platform[/bold]"
+    "\n[bold]Claude/Codex/Cursor/Cortex-native dlt pipeline building with dltHub platform[/bold]"
     "\n{lead}"
     "\n\n[bold]Which coding agent do you want to use?[/bold] [dim](↑/↓ to move, enter to confirm)[/dim]"
 )
 PROMPT_AGENT_LEAD_SETUP = "Set up your coding agent — it takes over from here."
 PROMPT_INSTALL_UV = "uv is required but was not found. Install uv now?"
+MSG_INSTALLING_UV = "uv is required but was not found: installing it with the official installer."
 PROMPT_LAUNCH_AGENT = "How do you want to continue?"
 PROMPT_LAUNCH_YES = "Launch {agent} now and hand it this prompt"
 PROMPT_LAUNCH_NO = "Skip — I'll paste the prompt into an agent myself"
@@ -42,14 +43,20 @@ MSG_LAUNCH_PLAN_RESOLVE = "Setup hit an error — let {agent} help resolve it an
 
 
 # Errors (call sites use .format() with named placeholders) -------------
-ERROR_UNKNOWN_AGENT = "Unknown agent {agent!r} for scaffold {scaffold!r}. Available: {available}"
 ERROR_UV_NOT_ON_PATH = "uv was installed, but it is not available on PATH yet. Open a new terminal and try again."
 ERROR_UV_COMMAND_FAILED = "Command failed with exit code {returncode}: {cmd}"
 ERROR_UV_COMMAND_NOT_FOUND = "Command not found: {cmd}"
 ERROR_UV_INSTALLER_FETCH = "Could not download uv installer: {reason}"
 ERROR_UV_NEEDS_POWERSHELL = "PowerShell is required to install uv on Windows."
 ERROR_UNKNOWN_SCAFFOLD = "Unknown scaffold {scaffold!r}. Available: {available}"
-ERROR_PARSE_PYPROJECT = "Could not parse generated pyproject.toml: {reason}"
+ERROR_PARSE_TOML = "Couldn't parse {path}: {reason}"
+ERROR_NO_PROJECT_TABLE = "{path} has no [project] table."
+ERROR_UNEXPECTED_TOML = "Expected a table or an array at {key!r} in the workspace settings."
+ERROR_DLTHUB_NOT_FOUND = (
+    "The `dlthub` command was not found in {path}. Run dlthub-start with `uvx dlthub-start@latest`."
+)
+ERROR_DLTHUB_FAILED_TO_START = "Couldn't start {cmd}: {reason}"
+ERROR_NO_ENTRY_SKILL = "The {toolkit} toolkit names no entry skill in {path}."
 ERROR_WRITE_FAILED = "Couldn't write to {path}: {reason}"
 ERROR_READ_FAILED = "Couldn't read {path}: {reason}"
 ERROR_CLIENT_SOURCE_NOT_FOUND = (
@@ -57,11 +64,17 @@ ERROR_CLIENT_SOURCE_NOT_FOUND = (
     "runtime/clients/cli checkout (or set DLTHUB_CLIENT_SOURCE)."
 )
 ERROR_NO_AGENT_NON_INTERACTIVE = (
-    "No coding agent selected, and this is a non-interactive run so the agent picker can't be shown. "
+    "dlt could not pick the coding agent, and this is a non-interactive run so the agent picker "
+    "can't be shown:\n\n{reason}\n\n"
     "Re-run with --agent <name>. If you are the coding agent running this command, pick yourself:\n"
     "  Claude Code  → --agent claude\n"
     "  Codex        → --agent codex\n"
-    "  Cursor       → --agent cursor"
+    "  Cursor       → --agent cursor\n"
+    "  Cortex Code  → --agent cortex"
+)
+ERROR_AGENT_NOT_SUPPORTED = (
+    "dlt set up {agent} in {project_dir}, but the onboarding toolkit supports only {supported}. "
+    "Remove the directory and re-run with --agent <name>."
 )
 
 
@@ -80,19 +93,22 @@ MSG_RELOCATED = "[yellow]Heads up:[/yellow] {relocated_from} isn't empty — sca
 MSG_PACKAGE_NAME = "Project package name: {package_name}"
 MSG_SKIPPED_UV_AND_SYNC = "\n[yellow]Skipped[/yellow] uv install and dependency sync.\n"
 MSG_SKIPPED_SYNC = "\n[yellow]Skipped[/yellow] dependency sync.\n"
-MSG_ADDING_AGENT_FILES = "Adding {agent} workbench files"
-MSG_ADDED_AGENT_FILES = "Added {agent} workbench files"
+MSG_AGENT_NOT_SELECTED = "dlt could not pick your coding agent:"
+MSG_CODING_AGENT = "Coding agent: {agent}"
 MSG_LAUNCHING_AGENT = (
     f"\n[bold {config.COLOR_CYAN}]Launching {{agent}}[/bold {config.COLOR_CYAN}] "
     "in {project_dir} — your skills and MCP server are ready.\n"
 )
 # Setup flow: each sub-step has a running (spinner/active) line and a "done" line it ticks to.
-MSG_CREATING_WORKSPACE = "Creating your workspace"
+MSG_CREATING_WORKSPACE = "Creating your workspace with dlthub init"
+MSG_WORKSPACE_CREATED = "Workspace created and your coding agent set up"
+MSG_ADDING_SAMPLE = "Adding the sample pipeline and the {toolkit} toolkit"
+MSG_SAMPLE_ADDED = "Added the sample pipeline and the {toolkit} toolkit"
 MSG_WORKSPACE_READY = "Workspace ready — dependencies installed in .venv"
-MSG_WORKSPACE_CREATED = "Workspace created"
 MSG_CONNECTING_DLTHUB = "Connecting to dltHub"
 MSG_CONNECTED_DLTHUB = "Logged in and connected to the playground workspace"
 MSG_SETUP_FAILED = "✗ Workspace setup hit an error:"
+MSG_STEP_FAILED = "✗ dlthub {step} failed (exit {returncode}):"
 # Panel titles ----------------------------------------------------------
 TITLE_BANNER = f"{config.DISTRIBUTION_NAME} v{{version}} [bold {config.COLOR_LIME}](beta)[/bold {config.COLOR_LIME}]"
 TITLE_ALL_SET = "You're all set"
@@ -131,8 +147,8 @@ LABEL_PROMPT = "Prompt:"
 
 
 # Links (URL + its display label) ---------------------------------------
-LINK_DOCS_URL = f"https://github.com/{config.GITHUB_ORG}/{config.WORKBENCH_REPO_NAME}/blob/master/README.md"
-LINK_DOCS_LABEL = f"github.com/{config.GITHUB_ORG}/{config.WORKBENCH_REPO_NAME}"
+LINK_DOCS_URL = f"https://github.com/{config.GITHUB_ORG}/{config.HARNESS_REPO_NAME}"
+LINK_DOCS_LABEL = f"github.com/{config.GITHUB_ORG}/{config.HARNESS_REPO_NAME}"
 
 
 # Hint text / badges / taglines -----------------------------------------
@@ -140,6 +156,9 @@ HINT_RECOMMENDED_SUFFIX = " [dim](recommended)[/dim]"
 HINT_ERROR_SHOWN_ABOVE = "<error shown above>"
 HINT_CODEX_SUFFIX = " [dim](or other agents, e.g. Copilot)[/dim]"
 HINT_NONE = "(none)"
+HINT_FINISH_TOOLKIT_INSTALL = (
+    "The workspace exists. Finish the agent setup in it with: uv run dlthub ai toolkit install {toolkit}"
+)
 HINT_BANNER_TAGLINE = "Onboarding"
 
 
@@ -163,14 +182,14 @@ CMD_CD = "cd {project_dir}"
 CMD_DEPLOY_RUN_HANDOFF_PROMPT = (
     "Scaffolding, login, and playground connection are done, and the dltHub AI agent files "
     "are installed in this workspace. To continue in this same session, use the "
-    f"`{config.ONE_SHOT_ENTRY_SKILL}` skill to deploy and run the sample pipeline. "
+    "`{skill}` skill to deploy and run the sample pipeline. "
     "The skill is located at {skill_path}."
 )
 CMD_RESOLVE_HANDOFF_PROMPT = (
     "Workspace setup hit an error during dltHub login / playground connection:\n\n"
     "{error}\n\n"
     "Diagnose and fix it using your dltHub tools and the `dlthub` CLI, then use the "
-    f"`{config.ONE_SHOT_ENTRY_SKILL}` skill to deploy and run the sample pipeline. "
+    "`{skill}` skill to deploy and run the sample pipeline. "
     "The skill is located at {skill_path}."
 )
 
@@ -178,5 +197,5 @@ CMD_RESOLVE_HANDOFF_PROMPT = (
 # Telemetry -------------------------------------------------------------
 MSG_TELEMETRY_NOTICE = (
     "[dim]dlthub-start sends anonymous usage events to help us improve user experience. "
-    "Opt out with --no-telemetry, DLTHUB_START_TELEMETRY=0, or DO_NOT_TRACK=1."
+    "Opt out with --no-telemetry, DLTHUB_START_TELEMETRY=0, or DO_NOT_TRACK=1.[/dim]"
 )

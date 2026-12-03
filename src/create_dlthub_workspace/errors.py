@@ -10,7 +10,7 @@ class WorkspaceError(Exception):
 
 
 class ScaffoldError(WorkspaceError):
-    """Raised when the bundled scaffold cannot be copied into the target directory."""
+    """Raised when the workspace files cannot be read or written."""
 
 
 class WorkspaceDirectoryNotEmptyError(ScaffoldError):
@@ -27,3 +27,18 @@ class WorkspaceDirectoryNotEmptyError(ScaffoldError):
 
 class UvError(WorkspaceError):
     """Raised when uv detection, installation, or execution fails."""
+
+
+class DlthubCommandError(WorkspaceError):
+    """Raised when a `dlthub` command exits non-zero."""
+
+    def __init__(self, step: str, returncode: int, output: str = "", hint: str | None = None) -> None:
+        self.step = step
+        self.returncode = returncode
+        self.output = output
+        self.hint = hint
+        super().__init__(f"dlthub {step} failed with exit code {returncode}")
+
+
+class AgentNotSelectedError(DlthubCommandError):
+    """Raised when `dlthub init` could not pick the coding agent. It wrote nothing."""

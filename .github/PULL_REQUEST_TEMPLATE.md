@@ -1,8 +1,8 @@
 <!--
-Title: use Conventional Commits — type(scope): description
+Title: use Conventional Commits — type(scope): description. It is the line of the release notes.
   types: feat | fix | chore | bug | improvement
-  scope (optional, kebab-case): ai, scaffold, minimal-workspace, cli, ...
-  e.g. feat(ai): add make update-ai, bump workbench, and clean up docs
+  scope (optional, kebab-case): cli, dlthub, sample, scripts, telemetry, ...
+  e.g. fix(dlthub): install the toolkit for the agent that dlthub init set up
 -->
 
 ## Overview
@@ -11,7 +11,7 @@ Title: use Conventional Commits — type(scope): description
 
 ## Changes
 
-<!-- Bullets of what changed. For larger PRs, group by area with a bold lead, e.g. **`config.py`**: ... -->
+<!-- Bullets of what changed. For larger PRs, group by area with a bold lead, e.g. **`cli.py`**: ... -->
 -
 
 ## Tests

@@ -19,6 +19,7 @@ from rich.text import Text
 
 from . import strings
 from .config import COLOR_AMBER, COLOR_CYAN, COLOR_LIME, VERSION
+from .errors import DlthubCommandError
 
 _BOLD_CYAN = f"bold {COLOR_CYAN}"
 _BOLD_LIME = f"bold {COLOR_LIME}"
@@ -41,6 +42,7 @@ CREATED_TREE: dict[str, tuple[str, ...]] = {
         "pyproject.toml",
         "pipeline.py",
         "__deployment__.py",
+        "notebooks/",
         ".dlt/",
         "README.md",
     ),
@@ -77,6 +79,21 @@ def print_error(headline: str, message: str) -> None:
             Padding(Text(message, style="red"), (0, 0, 0, 2)),
         )
     )
+
+
+def print_command_failed(exc: DlthubCommandError) -> None:
+    """The failed `dlthub` step with its output, then what to do next."""
+    headline = strings.MSG_STEP_FAILED.format(step=exc.step, returncode=exc.returncode)
+    print_error(headline, exc.output or str(exc))
+    if exc.hint:
+        console.print(Text(exc.hint))
+
+
+def print_agent_not_selected(output: str) -> None:
+    """Why dlt could not pick the coding agent, shown before the agent picker."""
+    console.print(Text(f"\n{strings.MSG_AGENT_NOT_SELECTED}", style="yellow"))
+    if output:
+        console.print(Padding(Text(output, style="dim"), (0, 0, 0, 2)))
 
 
 def print_verbatim(text: str) -> None:

@@ -1,212 +1,154 @@
-"""Tests for display panels (next-steps + banner).
-
-Uses `console.capture()` to grab rendered text so we can assert on
-the content of rich panels.
-"""
-
-from __future__ import annotations
-
 import os
 import re
-import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock
 
-from create_dlthub_workspace import strings
+import pytest
+
+from create_dlthub_workspace import display, strings
 from create_dlthub_workspace.config import VERSION
 from create_dlthub_workspace.display import (
     CREATED_TREE,
     NEXT_STEPS,
     _cd_target,
-    console,
     copy_to_clipboard,
+    print_agent_not_selected,
     print_banner,
+    print_command_failed,
     print_error,
     print_next_steps,
 )
+from create_dlthub_workspace.errors import DlthubCommandError
 from create_dlthub_workspace.scaffold import SCAFFOLDS_DIR
 
-# Captured panels carry ANSI styling and wrap to the terminal width; strip styling
-# + borders and collapse whitespace so substring checks don't depend on either.
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m|\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)")
+# entries of the created tree that `dlthub init` writes, not the sample code
+_CREATED_BY_DLTHUB_INIT = {"pyproject.toml", ".dlt"}
 
 
-def _panel_text(captured: str) -> str:
-    return " ".join(_ANSI_RE.sub("", captured).replace("│", " ").replace("|", " ").split())
+def _flat(text: str) -> str:
+    """Panel text without borders and with collapsed whitespace."""
+    return " ".join(text.replace("│", " ").replace("|", " ").split())
 
 
-class PrintNextStepsTests(unittest.TestCase):
-    def test_minimal_scaffold_renders_with_its_pipeline_command(self) -> None:
-        with console.capture() as cap:
-            print_next_steps(Path("/tmp/my_workspace"), scaffold="minimal_workspace")
-        output = cap.get()
-
-        self.assertIn("uv run dlthub run load_sample_shop", output)
-        # Minimal scaffold has an instruction-only step with no command.
-        self.assertIn("Edit pipeline.py", output)
-
-    def test_agent_prompt_shows_only_the_handoff_prompt(self) -> None:
-        ws = Path("/tmp/ws")
-        skill = ws / ".claude/skills/deploy-run-sample-pipeline"
-        prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill_path=skill)
-        with console.capture() as cap:
-            print_next_steps(
-                ws,
-                scaffold="minimal_workspace",
-                agent_prompt=prompt,
-                prompt_copied=True,
-            )
-        output = _panel_text(cap.get())
-
-        self.assertNotIn("uv run dlthub run load_sample_shop", output)
-        self.assertIn(strings.STEPS_LABEL_HANDOFF.format(project_dir=ws), output)
-        self.assertIn(str(skill), output)
-        self.assertIn("Already copied to your clipboard", output)
-
-    def test_unknown_scaffold_raises_key_error(self) -> None:
-        with self.assertRaises(KeyError):
-            print_next_steps(Path("/tmp/my_workspace"), scaffold="bogus")
-
-    def test_cd_step_uses_relative_path_for_workspace_under_cwd(self) -> None:
-        # A workspace created under the cwd should render a short, relative
-        # `cd` so the command is copy-pasteable from where the user ran us.
-        project_dir = Path.cwd() / "hello-world"
-        with console.capture() as cap:
-            print_next_steps(project_dir, scaffold="minimal_workspace")
-        output = cap.get()
-
-        self.assertIn("cd hello-world", output)
-        self.assertNotIn(f"cd {project_dir}", output)
-
-    def test_cd_step_omitted_when_target_is_cwd(self) -> None:
-        # Init-in-place: the workspace is the current directory, so there's
-        # nothing to cd into and the step should not render.
-        with console.capture() as cap:
-            print_next_steps(Path.cwd(), scaffold="minimal_workspace")
-        output = cap.get()
-
-        self.assertNotIn("cd ", output)
-        # The actual first step (the pipeline run) is still present.
-        self.assertIn("uv run dlthub run load_sample_shop", output)
+def test_next_steps_list_the_sample_pipeline_commands(render) -> None:
+    _, output = render(lambda: print_next_steps(Path("/tmp/my_workspace"), scaffold="minimal_workspace"))
+    assert "uv run dlthub run load_sample_shop" in output
+    # an instruction-only step with no command
+    assert "Edit pipeline.py" in output
 
 
-class PrintErrorTests(unittest.TestCase):
-    def test_prints_headline_and_indented_error_lines(self) -> None:
-        with console.capture() as cap:
-            print_error(strings.MSG_SETUP_FAILED, "Command failed with exit code 1: uv run dlthub login\n\nsome stderr")
-        output = _ANSI_RE.sub("", cap.get())
+def test_agent_prompt_shows_only_the_handoff_prompt(render) -> None:
+    ws = Path("/tmp/ws")
+    skill = ws / ".claude/skills/deploy-run-sample-pipeline"
+    prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill="deploy-run-sample-pipeline", skill_path=skill)
 
-        self.assertIn(strings.MSG_SETUP_FAILED, output)
-        self.assertIn("  Command failed with exit code 1: uv run dlthub login", output)
-        self.assertIn("  some stderr", output)
+    _, output = render(
+        lambda: print_next_steps(ws, scaffold="minimal_workspace", agent_prompt=prompt, prompt_copied=True)
+    )
+    output = _flat(output)
 
-    def test_bracketed_stderr_is_not_eaten_as_markup(self) -> None:
-        with console.capture() as cap:
-            print_error(strings.MSG_SETUP_FAILED, "[red herring] login failed")
-        output = _ANSI_RE.sub("", cap.get())
-
-        self.assertIn("[red herring] login failed", output)
+    assert "uv run dlthub run load_sample_shop" not in output
+    assert strings.STEPS_LABEL_HANDOFF.format(project_dir=ws) in output
+    assert str(skill) in output
+    assert "Already copied to your clipboard" in output
 
 
-class CdTargetTests(unittest.TestCase):
-    def test_relative_when_directly_under_cwd(self) -> None:
-        self.assertEqual(_cd_target(Path.cwd() / "hello-world"), "hello-world")
-
-    def test_relative_for_nested_path_under_cwd(self) -> None:
-        target = Path.cwd() / "nested" / "hello-world"
-        self.assertEqual(_cd_target(target), os.path.join("nested", "hello-world"))
-
-    def test_absolute_when_outside_cwd(self) -> None:
-        # A sibling of the cwd would relativize to "../..", so we keep it
-        # absolute instead of printing an ugly traversal.
-        outside = Path.cwd().parent / "outside-xyz" / "hello-world"
-        self.assertEqual(_cd_target(outside), str(outside))
+def test_unknown_scaffold_raises_key_error() -> None:
+    with pytest.raises(KeyError):
+        print_next_steps(Path("/tmp/my_workspace"), scaffold="bogus")
 
 
-class CreatedTreeTests(unittest.TestCase):
-    def test_created_tree_entries_exist_in_bundled_scaffolds(self) -> None:
-        for scaffold, entries in CREATED_TREE.items():
-            with self.subTest(scaffold=scaffold):
-                scaffold_dir = SCAFFOLDS_DIR / scaffold
-                self.assertTrue(scaffold_dir.is_dir())
-                for entry in entries:
-                    normalized = entry.rstrip("/")
-                    self.assertTrue(
-                        (scaffold_dir / normalized).exists(),
-                        f"{entry!r} is shown in the success panel but is missing from {scaffold}",
-                    )
+def test_cd_step_is_relative_under_cwd_and_omitted_for_cwd(render) -> None:
+    project_dir = Path.cwd() / "hello-world"
+    _, output = render(lambda: print_next_steps(project_dir, scaffold="minimal_workspace"))
+    assert "cd hello-world" in output
+    assert f"cd {project_dir}" not in output
 
-    def test_created_tree_covers_every_next_steps_scaffold(self) -> None:
-        # If a scaffold can render next steps, it should also render a matching
-        # "Created" tree.
-        self.assertEqual(set(CREATED_TREE), set(NEXT_STEPS))
+    _, output = render(lambda: print_next_steps(Path.cwd(), scaffold="minimal_workspace"))
+    assert "cd " not in output
+    assert "uv run dlthub run load_sample_shop" in output
 
 
-class ResumeStepsTests(unittest.TestCase):
-    def test_uv_not_installed_includes_install_command(self) -> None:
-        with console.capture() as cap:
-            print_next_steps(
-                Path("/tmp/my_workspace"),
-                scaffold="minimal_workspace",
-                needs_uv_install=True,
-                needs_deps=True,
-            )
-        output = cap.get()
-
-        self.assertIn("Install uv", output)
-        self.assertIn("curl -LsSf https://astral.sh/uv/install.sh", output)
-        self.assertIn("uv sync", output)
-
-    def test_uv_installed_omits_install_command(self) -> None:
-        with console.capture() as cap:
-            print_next_steps(
-                Path("/tmp/my_workspace"),
-                scaffold="minimal_workspace",
-                needs_deps=True,
-            )
-        output = cap.get()
-
-        self.assertNotIn("curl -LsSf", output)
-        self.assertIn("uv sync", output)
-
-    def test_finish_setup_still_points_to_the_sample_run(self) -> None:
-        with console.capture() as cap:
-            print_next_steps(
-                Path("/tmp/my_workspace"),
-                scaffold="minimal_workspace",
-                needs_deps=True,
-            )
-        output = cap.get()
-
-        self.assertIn("uv run dlthub run load_sample_shop", output)
+@pytest.mark.parametrize(
+    "target, expected",
+    [
+        pytest.param(Path.cwd() / "hello-world", "hello-world", id="under-cwd"),
+        pytest.param(Path.cwd() / "nested" / "hello-world", os.path.join("nested", "hello-world"), id="nested"),
+        pytest.param(
+            Path.cwd().parent / "outside-xyz" / "hello-world",
+            str(Path.cwd().parent / "outside-xyz" / "hello-world"),
+            id="outside-cwd",
+        ),
+    ],
+)
+def test_cd_target(target: Path, expected: str) -> None:
+    assert _cd_target(target) == expected
 
 
-class PrintBannerTests(unittest.TestCase):
-    def test_renders_with_version_in_title(self) -> None:
-        with console.capture() as cap:
-            print_banner()
-        output = cap.get()
-
-        self.assertIn(f"v{VERSION}", output)
-
-    def test_renders_beta_tag_next_to_version(self) -> None:
-        with console.capture() as cap:
-            print_banner()
-        output = cap.get()
-
-        self.assertIn("(beta)", output)
-
-
-class CopyToClipboardTests(unittest.TestCase):
-    @patch("create_dlthub_workspace.display.subprocess.run")
-    @patch("create_dlthub_workspace.display.shutil.which", return_value="/usr/bin/pbcopy")
-    def test_returns_true_when_clipboard_tool_succeeds(self, _which: object, run: object) -> None:
-        self.assertTrue(copy_to_clipboard("hello"))
-
-    @patch("create_dlthub_workspace.display.shutil.which", return_value=None)
-    def test_returns_false_when_no_clipboard_tool(self, _which: object) -> None:
-        self.assertFalse(copy_to_clipboard("hello"))
+@pytest.mark.parametrize(
+    "needs_uv_install, shows_uv_install",
+    [
+        pytest.param(True, True, id="uv-missing"),
+        pytest.param(False, False, id="uv-installed"),
+    ],
+)
+def test_finish_setup_steps(render, needs_uv_install: bool, shows_uv_install: bool) -> None:
+    _, output = render(
+        lambda: print_next_steps(
+            Path("/tmp/my_workspace"), scaffold="minimal_workspace", needs_uv_install=needs_uv_install, needs_deps=True
+        )
+    )
+    assert ("curl -LsSf https://astral.sh/uv/install.sh" in output) is shows_uv_install
+    assert "uv sync" in output
+    assert "uv run dlthub run load_sample_shop" in output
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_print_error_indents_the_message_and_keeps_brackets(render) -> None:
+    _, output = render(
+        lambda: print_error(strings.MSG_SETUP_FAILED, "[red herring] exit code 1: uv run dlthub login\n\nsome stderr")
+    )
+    assert strings.MSG_SETUP_FAILED in output
+    assert "  [red herring] exit code 1: uv run dlthub login" in output
+    assert "  some stderr" in output
+
+
+def test_print_command_failed_shows_the_output_and_the_hint(render) -> None:
+    error = DlthubCommandError("toolkit install", 1, "ERROR: [harness] unreachable", hint="finish it by hand")
+    _, output = render(lambda: print_command_failed(error))
+    assert "dlthub toolkit install failed (exit 1)" in output
+    assert "  ERROR: [harness] unreachable" in output
+    assert "finish it by hand" in output
+
+
+def test_print_agent_not_selected_shows_dlts_reason(render) -> None:
+    _, output = render(lambda: print_agent_not_selected("ERROR: Multiple AI coding agents detected: claude, cursor."))
+    assert strings.MSG_AGENT_NOT_SELECTED in output
+    assert "ERROR: Multiple AI coding agents detected: claude, cursor." in output
+
+
+def test_created_tree_lists_the_sample_code_and_what_dlthub_init_writes() -> None:
+    assert set(CREATED_TREE) == set(NEXT_STEPS)
+    for scaffold, entries in CREATED_TREE.items():
+        for entry in entries:
+            name = entry.rstrip("/")
+            assert name in _CREATED_BY_DLTHUB_INIT or (SCAFFOLDS_DIR / scaffold / name).exists(), entry
+
+
+def test_banner_shows_the_version_and_beta_tag(render) -> None:
+    _, output = render(print_banner)
+    assert f"v{VERSION}" in output
+    assert "(beta)" in output
+
+
+def test_copy_to_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(display.subprocess, "run", MagicMock())
+    monkeypatch.setattr(display.shutil, "which", lambda _: "/usr/bin/pbcopy")
+    assert copy_to_clipboard("hello")
+
+    monkeypatch.setattr(display.shutil, "which", lambda _: None)
+    assert not copy_to_clipboard("hello")
+
+
+def test_print_error_renders_no_ansi_when_captured_without_colors(render) -> None:
+    _, output = render(lambda: print_error("✗ headline", "message"))
+    assert not re.search(r"\x1b\[", output)

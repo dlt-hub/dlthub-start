@@ -5,9 +5,9 @@ build-backend = "hatchling.build"
 [project]
 name = "dlthub-start"
 version = "0.10.9"
-description = "Create a dltHub workspace and hand off to your coding agent — scaffold, install, log in, and connect a playground, then the agent deploys and runs the sample pipeline."
+description = "Create a dltHub workspace with `dlthub init`, add the sample pipeline, log in, connect a playground and hand off to your coding agent."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [
   { name = "dltHub" },
@@ -16,10 +16,15 @@ classifiers = [
   "Development Status :: 4 - Beta",
 ]
 dependencies = [
+  # the first dlt whose `dlthub init` sets up the coding agent
+  "dlt>=1.33.0",
+  # `dlthub init` pins the workspace to the installed dlthub-client, and reproduces a client installed from a path
+  "dlthub-client>=0.33.1",
+  "packaging>=23",
+  "tomlkit>=0.11.3",
+  "pyyaml>=5.4.1",
   "rich>=13.7",
   "beaupy>=3.9",
-  "posthog>=3.7",
-  "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.urls]
@@ -34,19 +39,19 @@ dev = [
   # Cap below 0.16: it enables new default lint rules that need a separate migration.
   "ruff>=0.6,<0.16",
   "mypy>=1.10",
-  "dlt>=1.28.0",
+  "types-pyyaml",
 ]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 extend-exclude = ["src/create_dlthub_workspace/scaffolds"]
 
 [tool.ruff.lint]
 extend-select = ["PLC0415"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 ignore_missing_imports = false
 strict_optional = true
 warn_redundant_casts = true
@@ -57,7 +62,7 @@ warn_return_any = true
 namespace_packages = true
 warn_unused_ignores = true
 show_error_codes = true
-files = ["src", "tests", "tests_integration", "scripts"]
+files = ["src", "tests", "tests_integration"]
 exclude = ["src/create_dlthub_workspace/scaffolds"]
 
 [[tool.mypy.overrides]]
@@ -72,17 +77,6 @@ warn_return_any = false
 
 [[tool.mypy.overrides]]
 module = "beaupy.*"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "posthog.*"
-ignore_missing_imports = true
-
-# `tomli` is only installed on Python <3.11 (we fall back to stdlib `tomllib`
-# on >=3.11), so it's absent from the dev env when running on newer pythons.
-# Suppress missing-stub errors there; the runtime path is short and stable.
-[[tool.mypy.overrides]]
-module = "tomli"
 ignore_missing_imports = true
 
 [project.scripts]

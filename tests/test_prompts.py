@@ -1,110 +1,46 @@
-"""Tests for the planning-phase prompts (beaupy + rich)."""
+from unittest.mock import MagicMock
 
-from __future__ import annotations
+import pytest
 
-import unittest
-from unittest.mock import MagicMock, patch
-
-from create_dlthub_workspace import strings
+from create_dlthub_workspace import prompts, strings
 from create_dlthub_workspace.config import AGENTS, RECOMMENDED
-from create_dlthub_workspace.display import console
-from create_dlthub_workspace.prompts import (
-    RECOMMENDED_SUFFIX,
-    _echo_selection,
-    choose_agent,
-    confirm,
+from create_dlthub_workspace.prompts import RECOMMENDED_SUFFIX, _echo_selection, choose_agent, confirm
+
+
+@pytest.fixture
+def select(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    mock = MagicMock(return_value=0)
+    monkeypatch.setattr(prompts.beaupy, "select", mock)
+    return mock
+
+
+def test_echo_selection_prints_the_value_with_a_tick(render) -> None:
+    _, output = render(lambda: _echo_selection("claude"))
+    assert "claude" in output
+    assert "●" in output
+
+
+def test_choose_agent_returns_the_selected_agent(select: MagicMock, render) -> None:
+    agent, output = render(choose_agent)
+
+    assert agent == AGENTS[0]
+    options = select.call_args.args[0]
+    assert RECOMMENDED_SUFFIX in next(option for option in options if RECOMMENDED.agent in option)
+    assert select.call_args.kwargs["cursor_index"] == list(AGENTS).index(RECOMMENDED.agent)
+    assert strings.PROMPT_AGENT_LEAD_SETUP in " ".join(output.split())
+
+
+@pytest.mark.parametrize(
+    "recommended, selected, expected_options, expected",
+    [
+        pytest.param(True, f"Yes{RECOMMENDED_SUFFIX}", [f"Yes{RECOMMENDED_SUFFIX}", "No"], True, id="recommended-yes"),
+        pytest.param(None, "No", ["Yes", "No"], False, id="no"),
+        pytest.param(None, "Yes", ["Yes", "No"], True, id="unbadged-yes"),
+    ],
 )
-
-
-class EchoSelectionTests(unittest.TestCase):
-    def test_prints_value_with_tick_and_bold_markup(self) -> None:
-        with console.capture() as cap:
-            _echo_selection("claude")
-        output = cap.get()
-
-        self.assertIn("claude", output)
-        # The tick character is rendered through rich markup; just verify it
-        # made it to the output stream.
-        self.assertIn("●", output)
-
-
-class ChooseAgentTests(unittest.TestCase):
-    @patch("create_dlthub_workspace.prompts.console.print")
-    @patch("create_dlthub_workspace.prompts.beaupy.select", return_value=0)
-    def test_returns_selected_agent(
-        self,
-        _select: MagicMock,
-        _console_print: MagicMock,
-    ) -> None:
-        self.assertEqual(choose_agent(), AGENTS[0])
-
-    @patch("create_dlthub_workspace.prompts.console.print")
-    @patch("create_dlthub_workspace.prompts.beaupy.select", return_value=0)
-    def test_recommended_agent_gets_badge(
-        self,
-        select: MagicMock,
-        _console_print: MagicMock,
-    ) -> None:
-        choose_agent()
-        options = select.call_args.args[0]
-        recommended_option = next(opt for opt in options if RECOMMENDED.agent in opt)
-        self.assertIn(RECOMMENDED_SUFFIX, recommended_option)
-
-    @patch("create_dlthub_workspace.prompts.console.print")
-    @patch("create_dlthub_workspace.prompts.beaupy.select", return_value=0)
-    def test_defaults_cursor_to_recommended_agent(
-        self,
-        select: MagicMock,
-        _console_print: MagicMock,
-    ) -> None:
-        choose_agent()
-        self.assertEqual(select.call_args.kwargs["cursor_index"], list(AGENTS).index(RECOMMENDED.agent))
-
-    @patch("create_dlthub_workspace.prompts.beaupy.select", return_value=0)
-    def test_header_uses_setup_lead(self, _select: MagicMock) -> None:
-        with console.capture() as cap:
-            choose_agent()
-        output = " ".join(cap.get().split())
-        self.assertIn(strings.PROMPT_AGENT_LEAD_SETUP, output)
-
-
-class ConfirmTests(unittest.TestCase):
-    @patch("create_dlthub_workspace.prompts.console.print")
-    @patch("create_dlthub_workspace.prompts.beaupy.select")
-    def test_recommended_true_badges_yes_option(
-        self,
-        select: MagicMock,
-        _console_print: MagicMock,
-    ) -> None:
-        select.return_value = f"Yes{RECOMMENDED_SUFFIX}"
-
-        result = confirm("Install?", recommended=True)
-
-        self.assertTrue(result)
-        options = select.call_args.args[0]
-        self.assertEqual(options[0], f"Yes{RECOMMENDED_SUFFIX}")
-        self.assertEqual(options[1], "No")
-
-    @patch("create_dlthub_workspace.prompts.console.print")
-    @patch("create_dlthub_workspace.prompts.beaupy.select", return_value="No")
-    def test_no_selection_returns_false(
-        self,
-        _select: MagicMock,
-        _console_print: MagicMock,
-    ) -> None:
-        self.assertFalse(confirm("Install?"))
-
-    @patch("create_dlthub_workspace.prompts.console.print")
-    @patch("create_dlthub_workspace.prompts.beaupy.select", return_value="Yes")
-    def test_no_recommended_flag_leaves_both_options_unbadged(
-        self,
-        select: MagicMock,
-        _console_print: MagicMock,
-    ) -> None:
-        confirm("Install?")
-        options = select.call_args.args[0]
-        self.assertEqual(options, ["Yes", "No"])
-
-
-if __name__ == "__main__":
-    unittest.main()
+def test_confirm(
+    select: MagicMock, recommended: bool | None, selected: str, expected_options: list[str], expected: bool
+) -> None:
+    select.return_value = selected
+    assert confirm("Install?", recommended=recommended) is expected
+    assert select.call_args.args[0] == expected_options

@@ -1,99 +1,125 @@
-# Contributing
-
-Thanks for helping improve `dlthub-start`. This project uses a
-standard Python `src/` layout, `uv` for environment management, `ruff` for
-formatting/linting, and `mypy` for type checking.
-
-The package itself supports Python 3.10+. Generated dltHub workspaces currently
-target Python 3.12+ because their scaffold dependencies do.
+# Contributing to dlthub-start
 
 ## Setup
 
-Install development dependencies into a local virtual environment:
-
 ```bash
 make dev
-```
-
-Run the CLI from the checkout:
-
-```bash
 uv run dlthub-start --help
 ```
 
-Create a workspace non-interactively (for tests/CI). `--setup-only` and
-`--scaffold-only` are hidden testing shortcuts that cut the guided setup short —
-both skip login, playground connection, and the agent hand-off. `--setup-only`
-still installs dependencies (and uses the default agent); `--scaffold-only` stops
-right after scaffolding, before the dependency sync. Both are deliberately absent
-from `--help`; the normal, complete path is interactive (no flag):
+## Checks
 
 ```bash
-uv run dlthub-start my-workspace --setup-only
+make fl                 # format + lint-fix
+make lint               # ruff + mypy (no writes)
+make test               # unit tests
+make test-integration   # e2e: the real dlthub init, the AI harness and uv sync (needs network)
+make ci                 # everything CI runs
 ```
 
-Create a workspace without installing the generated workspace's dependencies:
+## Layout
+
+- `src/create_dlthub_workspace/` — the CLI. `cli.py` runs the steps; `dlthub.py` builds the `dlthub` commands, runs
+  them and reads the installed entry skill back from `.dlt/.toolkits`; `project_metadata.py` adds what the sample needs
+  to the files that `dlthub init` writes; `scaffold.py` picks the target directory and copies the sample; `uv.py` runs
+  uv.
+- `src/create_dlthub_workspace/scaffolds/minimal_workspace/` — the bundled sample code: the pipeline, the deployment
+  module, the onboarding notebook with its marimo session snapshot, and `.scripts/`, which use the `dlthub_sdk`.
+- `tests/` — fast unit tests. `tests_integration/` — slow end-to-end tests that run the real `dlthub init` of the
+  installed dlt, fetch the AI harness and run `uv sync`, each in a scratch home directory.
+
+dlthub-start bundles no workspace files and no skills. `dlthub init` writes `pyproject.toml`, `.gitignore` and `.dlt/`,
+and the AI harness the skills, rules and MCP server of the coding agent, so a change to those belongs in dlt or in
+[dlt-hub/dlthub-ai-harness](https://github.com/dlt-hub/dlthub-ai-harness), not here. What the sample needs on top of
+them lives in the `SAMPLE_*` constants in `config.py`.
+
+## The sample
+
+- When you change the notebook and re-export its session snapshot
+  (`notebooks/onboarding_success/__marimo__/session/`), move the `marimo==` pin in `SAMPLE_DEPENDENCIES` to the
+  snapshot's `marimo_version`. The deployed notebook replays its pre-built outputs only on that version, and
+  `tests/test_notebook.py` checks they match.
+- `.scripts/` run inside the workspace with `uv run`. Keep them on the `dlthub_sdk` and the `dlthub` CLI; the one-shot
+  skill of the AI harness calls them by name.
+
+## Testing toolkit changes
+
+The `one-shot` toolkit and the `init` toolkit come from the
+[dltHub AI harness](https://github.com/dlt-hub/dlthub-ai-harness). To try changes to them before they are released,
+point `dlthub-start` at a checkout:
 
 ```bash
-uv run dlthub-start my-workspace --scaffold-only
+make workspace HARNESS_LOCATION=../dlthub-ai-workbench ARGS="--agent claude"
+uv run dlthub-start /tmp/ws --agent claude --setup-only --harness-location ../dlthub-ai-workbench
 ```
 
-Choose an AI workbench explicitly:
+After `dlthub init`, it runs `dlthub ai init --location <checkout> --overwrite`, which installs the `init` toolkit
+from the checkout and records it in the workspace's `.dlt/.toolkits`, so `dlthub ai toolkit install` and every later
+toolkit command in that workspace use the checkout too. A local path is read as it is, with uncommitted changes; a git
+URL takes `--harness-branch`. `dlthub init` itself always fetches the released harness first, so it needs network.
+
+The integration tests take the same checkout from an environment variable. The Cortex Code case runs only with it, until
+the released harness has the `one-shot` toolkit for Cortex Code:
 
 ```bash
-uv run dlthub-start my-workspace --agent claude
-uv run dlthub-start my-workspace --agent claude --agent codex
+DLTHUB_START_HARNESS_LOCATION=$(realpath ../dlthub-ai-workbench) make test-integration
 ```
 
-Create a disposable test workspace under `examples/`:
+## Testing another dlt
+
+`dlthub-start` depends on `dlt>=1.33.0`, the first dlt whose `dlthub init` sets up the coding agent. To run against a
+local dlt checkout, install it into a separate environment:
 
 ```bash
-make workspace
+uv venv /tmp/dlthub-start-venv
+uv pip install --python /tmp/dlthub-start-venv/bin/python -e . /path/to/dlt
+/tmp/dlthub-start-venv/bin/dlthub-start /tmp/ws --agent claude --setup-only
 ```
 
-The `workspace` target recreates `examples/my-workspace` by default. It
-pre-deletes that directory before running the CLI, so only use it for
-throwaway local workspaces. To target a different directory:
+A dlt installed from a path or git is reproduced in the workspace's `[tool.uv.sources]`, so `uv sync` there installs
+the same dlt.
+
+## Hidden testing shortcuts
+
+`--setup-only` and `--scaffold-only` cut the guided setup short and are absent from `--help`. Both skip login, the
+playground connection and the agent hand-off; when dlt cannot pick the agent, both use `claude`. `--setup-only` still
+installs the dependencies; `--scaffold-only` stops before `uv sync`.
 
 ```bash
-make workspace WORKSPACE_DIR=examples/my-demo
+uv run dlthub-start my-workspace --agent claude --setup-only
 ```
+
+`make workspace` recreates `examples/my-workspace` (it pre-deletes that directory) and runs the full interactive flow;
+pass `WORKSPACE_DIR=examples/my-demo` or `ARGS="--agent codex"` to change it.
 
 ### Testing against dev/local runtime stacks
 
-`make workspace` targets prod (the released `dlthub-client` from PyPI). To scaffold
-a throwaway workspace pointed at a non-prod runtime instead:
+`make workspace` targets prod. To create a throwaway workspace pointed at a non-prod runtime instead:
 
 | Target | Stack | Notes |
 |---|---|---|
-| `make workspace-dev` | `api.dlthub.dev` | editable `dlthub-client` from a local checkout |
-| `make workspace-local` | `api.dlthub.test` (+ `auth.dlthub.test`) | editable client; skips TLS verify (mkcert CA isn't in Python's bundle) |
-| `make workspace-stage` | `api.dlthub.net` | released client |
+| `make workspace-dev` | `api.dlthub.dev` | |
+| `make workspace-local` | `api.dlthub.test` (+ `auth.dlthub.test`) | skips TLS verify (mkcert CA isn't in Python's bundle) |
+| `make workspace-stage` | `api.dlthub.net` | |
 
-`workspace-dev`/`workspace-local` pin the stack's `api_base_url` (and, for local,
-`auth_base_url` — it sits on its own host) into the workspace's `.dlt/config.toml`
-at scaffold time via the CLI's `--api-base-url` / `--auth-base-url` flags. They also
-point `dlthub-client` at a local runtime checkout (editable, via
-`--dlthub-client-source`) so the client matches an API that may be ahead of the
-released package. The checkout defaults to the sibling `../runtime/clients/cli`;
-override it:
+They pin the stack's `api_base_url` (and, for local, `auth_base_url`) into the workspace's `.dlt/config.toml` with the
+CLI's `--api-base-url` / `--auth-base-url` flags. Set `DLTHUB_CLIENT_SOURCE=/path/to/runtime/clients/cli` to install
+`dlthub-client` from a local checkout (editable, via `--dlthub-client-source`) when the API is ahead of the released
+client.
 
-```bash
-DLTHUB_CLIENT_SOURCE=/path/to/runtime/clients/cli make workspace-dev
-```
-
-When running `dlthub` commands **by hand** in a local workspace, set
-`DLT_RUNTIME_INSECURE=true` (the mkcert cert isn't in Python's trust bundle), e.g.
-`DLT_RUNTIME_INSECURE=true uv run dlthub login`. Browser login against the local
-stack also needs the runtime's mock host resolvable — add `127.0.0.1 dev-mock-services`
-to `/etc/hosts`.
+When running `dlthub` commands **by hand** in a local workspace, set `DLT_RUNTIME_INSECURE=true` (the mkcert cert isn't
+in Python's trust bundle), e.g. `DLT_RUNTIME_INSECURE=true uv run dlthub login`. Browser login against the local stack
+also needs the runtime's mock host resolvable — add `127.0.0.1 dev-mock-services` to `/etc/hosts`.
 
 ## Telemetry
 
-The CLI sends anonymous usage events to PostHog. Users opt out with `--no-telemetry`,
-`DLTHUB_START_TELEMETRY=0`, or `DO_NOT_TRACK=1`, and an existing dlt opt-out
-(`runtime.dlthub_telemetry = false` in dlt's global `config.toml`, or
-`RUNTIME__DLTHUB_TELEMETRY=0`) is honored.
+The CLI sends one anonymous usage event per run to PostHog's capture API, with a plain HTTP request. Users opt out with
+`--no-telemetry`, `DLTHUB_START_TELEMETRY=0`, or `DO_NOT_TRACK=1`. A dlt opt-out (`runtime.dlthub_telemetry = false`)
+is resolved by dlt from its usual config and environment, and is honored. The first three also set
+`RUNTIME__DLTHUB_TELEMETRY=false` for the `dlthub` commands the CLI runs. The device id is dlt's anonymous id.
+
+Each event carries the dlt version, the coding agent and, on a failed `dlthub` command, the step that failed (`init` or
+`toolkit install`).
 
 For development and testing, three environment variables override the defaults:
 
@@ -103,174 +129,25 @@ For development and testing, three environment variables override the defaults:
 | `DLTHUB_START_POSTHOG_KEY` | Override the bundled PostHog project key. |
 | `DLTHUB_START_POSTHOG_HOST` | Override the PostHog host (default `https://eu.i.posthog.com`). |
 
-Released builds bake the project key into a gitignored `_telemetry_key.py`; a dev
-checkout has no key, so telemetry stays disabled until you set
-`DLTHUB_START_POSTHOG_KEY`. To exercise the full path against a throwaway PostHog
-project:
+Released builds bake the project key into a gitignored `_telemetry_key.py`; a dev checkout has no key, so telemetry
+stays disabled until you set `DLTHUB_START_POSTHOG_KEY`. To exercise the full path against a throwaway PostHog project:
 
 ```bash
 DLTHUB_START_TELEMETRY=1 \
 DLTHUB_START_POSTHOG_KEY=phc_your_test_key \
 DLTHUB_START_POSTHOG_HOST=https://eu.i.posthog.com \
-  uv run dlthub-start my-workspace --setup-only
+  uv run dlthub-start my-workspace --agent claude --setup-only
 ```
 
-For releases, put the real key in a gitignored `.make.env`
-(`DLTHUB_START_POSTHOG_KEY=phc_...`); the Makefile loads it into `uv build`, and
-`make publish` refuses to run without it.
+For releases, put the real key in a gitignored `.make.env` (`DLTHUB_START_POSTHOG_KEY=phc_…`); the Makefile loads it
+into `uv build`, and `make publish` refuses to run without it.
 
-## Tests
+## Releasing
 
-Run the fast unit test suite:
+See Releasing in [README.md](README.md). There is no changelog file: write pull request titles as Conventional
+Commits, they are the lines of the release notes.
 
-```bash
-make test
-```
+## Code style
 
-Run the fast end-to-end coverage that avoids a real generated-workspace
-dependency sync:
-
-```bash
-uv run python -m unittest \
-  tests_integration.test_e2e_workspace.WorkspaceCreationFastTests \
-  tests_integration.test_e2e_workspace.InstalledEntryPointTests
-```
-
-Run all integration tests:
-
-```bash
-make test-integration
-```
-
-`make test-integration` includes a slow path that invokes the real CLI and runs
-`uv sync` in a generated workspace. It may require network access and can take
-noticeably longer than the unit suite.
-
-Run a quick bytecode compile check:
-
-```bash
-make compile
-```
-
-### Asserting on rendered output
-
-`display.console` is a plain `Console()` that auto-detects color from stdout, so
-captured panel output is plain text when piped (CI) but carries ANSI styling and
-wraps to the terminal width in an interactive shell. A test that asserts on
-`console.capture()` output without normalizing will pass in one environment and
-fail in the other. Use `_panel_text()` in `tests/test_display.py` — it strips ANSI
-styling and panel borders and collapses whitespace, so substring checks don't
-depend on color or terminal width.
-
-## Quality Checks
-
-Format code:
-
-```bash
-make format
-```
-
-Run linting and type checks:
-
-```bash
-make lint
-```
-
-Run the same format/lint/type-check sequence used by CI:
-
-```bash
-make lint-ci
-```
-
-Run the full local CI workflow:
-
-```bash
-make ci
-```
-
-`make ci` runs compile checks, linting, unit tests, integration tests, lockfile
-drift checks, AI scaffold drift checks, and package build.
-
-## Build
-
-Build the package:
-
-```bash
-make build
-```
-
-The build artifacts are written to `dist/`.
-
-## AI Workbench Scaffolds
-
-The generated workspace includes vendored dltHub AI workbench files for Claude,
-Cursor, and Codex. These files are generated into each bundled scaffold, not
-downloaded during normal CLI execution.
-
-The source ref is pinned in `WORKBENCH_REF` in
-`src/create_dlthub_workspace/config.py`. To refresh the vendored AI files:
-
-1. Run `make update-ai` to bump `WORKBENCH_REF` to the latest
-   `dlt-hub/dlthub-ai-workbench` commit and regenerate the scaffolds. Pass
-   `make update-ai REF=<sha>` to pin a specific commit instead.
-2. Review the scaffold diff carefully.
-3. Run `make check-ai`.
-4. Commit the `WORKBENCH_REF` change and regenerated scaffold files together.
-
-`make update-ai` rewrites `WORKBENCH_REF` and then runs `make generate-ai`; if
-you only need to regenerate against the already-pinned ref, run `make
-generate-ai` directly. `make check-ai` reruns generation and fails if the
-committed scaffolds drift from the pinned workbench ref.
-
-## Lockfiles
-
-There are two committed `uv.lock` files: the root project's, and the bundled
-workspace scaffold's (`src/create_dlthub_workspace/scaffolds/minimal_workspace/uv.lock`,
-shipped so new workspaces install from pinned versions). Each has a symmetric
-pair of make targets:
-
-| | Upgrade | Drift check |
-|---|---|---|
-| Root | `make lock-upgrade` | `make lock-check` |
-| Scaffold | `make scaffold-lock-upgrade` | `make scaffold-lock-check` |
-
-- `*-upgrade` re-resolves the lockfile to the newest dependency versions its
-  `pyproject.toml` allows. Pass `PKG=<name>` to bump a single package instead of
-  everything. Review the diff and commit.
-- `*-check` fails if the lockfile is out of sync with its `pyproject.toml`. Both
-  checks run in CI and are part of `make ci`; if one fails, run the matching
-  `*-upgrade` target and commit.
-
-## Release Checklist
-
-Bump the version — this rewrites `pyproject.toml` and `uv.lock` together.
-`config.VERSION` is read from package metadata, so the version in `pyproject.toml`
-is the single source; nothing else needs editing.
-
-```bash
-make version-upgrade          # prompts for major / minor / patch
-make version-upgrade-patch    # non-interactive (also -minor / -major)
-```
-
-`version-upgrade` prompts interactively; the `version-upgrade-{patch,minor,major}`
-variants (or `make version-upgrade LEVEL=patch`) are non-interactive for CI/agents.
-
-Before publishing, verify:
-
-```bash
-uv run dlthub-start --help
-make ci
-```
-
-The package exposes a single console command:
-
-```text
-dlthub-start
-```
-
-Then build and publish to PyPI (prompts for a PyPI API token):
-
-```bash
-make publish
-```
-
+Write self-explanatory code. Do not add comments that narrate what the code does; reserve comments for the non-obvious
+*why*. See `.claude/rules/` and the `comment-style` skill.

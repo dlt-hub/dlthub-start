@@ -1,21 +1,19 @@
 .venv/
-**/.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 dist/
 build/
 *.egg-info/
-**/.dlt/.var/
-**/.dlt/data/
-**/.dlt/state/
-**/_local/
 
 # Example workspaces created for testing
 examples/
 
 src/create_dlthub_workspace/_telemetry_key.py
 
-# Local release envs loaded by the Makefile
+# Local release secrets loaded by the Makefile (e.g. DLTHUB_START_POSTHOG_KEY)
 .make.env
+
+.claude/settings.local.json
