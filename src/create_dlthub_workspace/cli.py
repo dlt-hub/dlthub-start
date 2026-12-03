@@ -11,10 +11,9 @@ from pathlib import Path
 from . import strings, telemetry
 from .config import (
     AGENT_LAUNCH_COMMANDS,
-    AGENT_SKILLS_DIR,
     AGENTS,
     DISTRIBUTION_NAME,
-    ONE_SHOT_ENTRY_SKILL,
+    ONE_SHOT_TOOLKIT,
     PLAYGROUND_WORKSPACE,
     RECOMMENDED,
 )
@@ -22,7 +21,9 @@ from .display import (
     console,
     copy_to_clipboard,
     err_console,
+    print_agent_not_selected,
     print_banner,
+    print_command_failed,
     print_created_tree,
     print_dir_not_empty,
     print_error,
@@ -32,16 +33,28 @@ from .display import (
     substep,
     substep_detail,
 )
-from .errors import UvError, WorkspaceDirectoryNotEmptyError, WorkspaceError
-from .project_metadata import apply_dlthub_client_source, apply_runtime_base_urls, apply_workspace_name
-from .prompts import choose_agent, confirm, stdin_is_interactive
-from .scaffold import (
-    copy_scaffold,
-    overlay_agent,
-    resolve_workspace_target,
-    validate_agent,
-    validate_scaffold_name,
+from .dlthub import (
+    DlthubStep,
+    build_env,
+    find_dlthub,
+    get_dlt_version,
+    harness_step,
+    init_step,
+    raise_on_failure,
+    read_installed_agent,
+    read_installed_entry_skill,
+    run_step,
+    toolkit_step,
 )
+from .errors import AgentNotSelectedError, DlthubCommandError, UvError, WorkspaceDirectoryNotEmptyError, WorkspaceError
+from .project_metadata import (
+    apply_dlthub_client_source,
+    apply_runtime_base_urls,
+    apply_sample_settings,
+    normalize_project_name,
+)
+from .prompts import choose_agent, confirm, stdin_is_interactive
+from .scaffold import copy_sample_code, resolve_workspace_target, validate_scaffold_name, validate_target_dir
 from .uv import execute_uv_install, find_uv, run_uv_command, run_uv_sync
 
 
@@ -70,8 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=DISTRIBUTION_NAME,
         description=(
-            "Create a dltHub workspace and hand off to your coding agent — scaffold, install, "
-            "log in, and connect a playground, then the agent deploys and runs the sample pipeline."
+            "Create a dltHub workspace with `dlthub init` and hand off to your coding agent — add the "
+            "sample pipeline, install, log in, and connect a playground, then the agent deploys and runs it."
         ),
     )
     parser.add_argument(
@@ -79,21 +92,26 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         help=(
-            "Directory to scaffold into. Defaults to the current directory, falling back to "
+            "Directory to create the workspace in. Defaults to the current directory, falling back to "
             "a ./playground subdirectory (then ./playground-N) when it isn't empty. An explicit "
             "name that's occupied falls back to <name>-1, <name>-2, …"
         ),
     )
+    # takes a required value, unlike in `dlthub init`, so it never swallows the directory
     parser.add_argument(
         "--agent",
+        default=None,
         choices=AGENTS,
-        help=f"Coding agent to set up ({', '.join(AGENTS)}). If omitted, you'll be prompted to choose (default: {RECOMMENDED.agent}).",
+        help=(
+            f"Coding agent to set up ({', '.join(AGENTS)}). dlt detects it when omitted; "
+            f"if it can't, you're prompted to choose (default: {RECOMMENDED.agent})."
+        ),
     )
     parser.add_argument(
         "--api-base-url",
         metavar="URL",
         default=None,
-        help="Point the workspace at a non-prod dltHub runtime by writing api_base_url into .dlt/config.toml at scaffold time (omit for prod).",
+        help="Point the workspace at a non-prod dltHub runtime by writing api_base_url into .dlt/config.toml (omit for prod).",
     )
     parser.add_argument(
         "--auth-base-url",
@@ -108,6 +126,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Point dlthub-client at a local runtime checkout (editable) for dev/local stacks whose API can outrun the released client; omit for prod (PyPI client).",
     )
     parser.add_argument(
+        "--harness-location",
+        metavar="LOCATION",
+        default=None,
+        help=(
+            "Advanced. Git URL or local path of the dltHub AI harness to install the toolkits from, for example "
+            "a checkout to test toolkit changes (omit for the released harness)."
+        ),
+    )
+    parser.add_argument(
+        "--harness-branch",
+        metavar="BRANCH",
+        default=None,
+        help="Advanced. Branch of --harness-location to install the toolkits from.",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -116,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-telemetry",
         action="store_true",
-        help="Disable usage telemetry for this run.",
+        help="Disable usage telemetry for this run, also in the dlthub commands it runs.",
     )
     # Dev/CI only; hidden from --help. Both skip login + playground connection.
     # --setup-only installs deps; --scaffold-only skips deps too.
@@ -149,6 +182,11 @@ def main(argv: list[str] | None = None) -> int:
         telemetry.track_run("failed", error_code=type(exc).__name__)
         print_dir_not_empty(exc.project_dir)
         return 2
+    except DlthubCommandError as exc:
+        telemetry.add_properties(failed_step=exc.step)
+        telemetry.track_run("failed", error_code=type(exc).__name__)
+        print_command_failed(exc)
+        return exc.returncode if exc.returncode > 0 else 1
     except WorkspaceError as exc:
         telemetry.track_run("failed", error_code=type(exc).__name__)
         print_error(strings.MSG_ERROR_PREFIX, str(exc))
@@ -177,15 +215,10 @@ def run(args: argparse.Namespace) -> None:
     if args.setup_only or args.scaffold_only:
         err_console.print(strings.MSG_TESTING_SHORTCUT_NOTE)
 
-    # The agent picker can't run without a TTY, so a non-interactive run must name the agent.
-    if not interactive and args.agent is None and not args.setup_only:
-        raise WorkspaceError(strings.ERROR_NO_AGENT_NON_INTERACTIVE)
-
     verbose = args.verbose
     scaffold = RECOMMENDED.scaffold
     validate_scaffold_name(scaffold)
-    if args.agent is not None:
-        validate_agent(scaffold=scaffold, agent=args.agent)
+    telemetry.add_properties(dlt_version=str(get_dlt_version()))
 
     resolution = resolve_workspace_target(args.project_dir)
     project_dir = resolution.project_dir
@@ -193,67 +226,89 @@ def run(args: argparse.Namespace) -> None:
         console.print(strings.MSG_RELOCATED.format(relocated_from=resolution.relocated_from, project_dir=project_dir))
 
     uv_executable = find_uv()
-    if uv_executable is None and (
-        args.setup_only or confirm(strings.PROMPT_INSTALL_UV, recommended=RECOMMENDED.install_uv)
-    ):
-        uv_executable = execute_uv_install(verbose=verbose)
+    if uv_executable is None:
+        # without a terminal the prompt cannot be shown, so its recommended answer applies
+        if args.setup_only or not interactive:
+            install_uv = RECOMMENDED.install_uv
+            if install_uv:
+                console.print(strings.MSG_INSTALLING_UV)
+        else:
+            install_uv = confirm(strings.PROMPT_INSTALL_UV, recommended=RECOMMENDED.install_uv)
+        if install_uv:
+            uv_executable = execute_uv_install(verbose=verbose)
+
+    dlthub = find_dlthub()
+    env = build_env(uv_executable, telemetry_off=telemetry.is_opted_out(args.no_telemetry))
+    package_name = normalize_project_name(project_dir.name)
+    _init_workspace(dlthub, project_dir, env, package_name, args, interactive=interactive)
+    agent = read_installed_agent(project_dir)
+    if agent not in AGENTS:
+        raise WorkspaceError(
+            strings.ERROR_AGENT_NOT_SUPPORTED.format(agent=agent, project_dir=project_dir, supported=", ".join(AGENTS))
+        )
 
     install_deps = uv_executable is not None and not args.scaffold_only
     with substep(
-        strings.MSG_CREATING_WORKSPACE,
-        strings.MSG_WORKSPACE_READY if install_deps else strings.MSG_WORKSPACE_CREATED,
+        strings.MSG_ADDING_SAMPLE.format(toolkit=ONE_SHOT_TOOLKIT),
+        strings.MSG_WORKSPACE_READY if install_deps else strings.MSG_SAMPLE_ADDED.format(toolkit=ONE_SHOT_TOOLKIT),
         verbose=verbose,
     ):
-        copy_scaffold(project_dir, scaffold=scaffold, agent=None)
-        package_name = apply_workspace_name(project_dir, project_dir.name)
+        if args.harness_location:
+            _run_dlthub(
+                dlthub, harness_step(args.harness_location, args.harness_branch), project_dir, env, verbose=verbose
+            )
+        _run_dlthub(dlthub, toolkit_step(), project_dir, env, verbose=verbose)
+        copy_sample_code(project_dir, scaffold=scaffold)
+        apply_sample_settings(project_dir)
         if args.api_base_url or args.auth_base_url:
             apply_runtime_base_urls(project_dir, api_base_url=args.api_base_url, auth_base_url=args.auth_base_url)
         if args.dlthub_client_source:
             apply_dlthub_client_source(project_dir, args.dlthub_client_source)
-        if uv_executable is not None and not args.scaffold_only:
+        if uv_executable is not None and install_deps:
             run_uv_sync(uv_executable, project_dir, verbose=verbose)
+    entry_skill = read_installed_entry_skill(project_dir)
+    telemetry.add_properties(agent=agent)
+    substep_detail(strings.MSG_CODING_AGENT.format(agent=agent))
     substep_detail(strings.MSG_PACKAGE_NAME.format(package_name=package_name))
     print_created_tree(scaffold)
 
     if uv_executable is None:
-        _finalize_agent(project_dir, scaffold, args, verbose=verbose)
         console.print(strings.MSG_SKIPPED_UV_AND_SYNC)
         print_next_steps(project_dir, scaffold=scaffold, needs_uv_install=True, needs_deps=True)
         return
 
     if args.scaffold_only:
-        _finalize_agent(project_dir, scaffold, args, verbose=verbose)
         console.print(strings.MSG_SKIPPED_SYNC)
         print_next_steps(project_dir, scaffold=scaffold, needs_deps=True)
         return
 
     if args.setup_only:
-        _finalize_agent(project_dir, scaffold, args, verbose=verbose)
         console.print()
         print_next_steps(project_dir, scaffold=scaffold)
         return
 
     setup_error: str | None = None
     try:
-        _login_and_connect_playground(uv_executable, project_dir, verbose=verbose)
+        _login_and_connect_playground(uv_executable, project_dir, verbose=verbose, interactive=interactive)
     except UvError as exc:
         setup_error = str(exc)
         print_error(strings.MSG_SETUP_FAILED, setup_error)
 
-    agent = _finalize_agent(project_dir, scaffold, args, verbose=verbose)
-    skill_path = _entry_skill_path(project_dir, agent)
-    plan_skill_path = f"{AGENT_SKILLS_DIR[agent]}/{ONE_SHOT_ENTRY_SKILL}"
+    skill_path = project_dir / entry_skill.path
+    plan_skill_path = entry_skill.path.as_posix()
     if setup_error is None:
         plan = strings.MSG_LAUNCH_PLAN
         headline = strings.TITLE_ALL_SET
-        handoff_prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill_path=skill_path)
-        plan_prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill_path=plan_skill_path)
+        handoff_prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill=entry_skill.name, skill_path=skill_path)
+        plan_prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill=entry_skill.name, skill_path=plan_skill_path)
     else:
         plan = strings.MSG_LAUNCH_PLAN_RESOLVE
         headline = strings.TITLE_ALMOST_THERE
-        handoff_prompt = strings.CMD_RESOLVE_HANDOFF_PROMPT.format(skill_path=skill_path, error=setup_error)
+        handoff_prompt = strings.CMD_RESOLVE_HANDOFF_PROMPT.format(
+            skill=entry_skill.name, skill_path=skill_path, error=setup_error
+        )
         plan_prompt = strings.CMD_RESOLVE_HANDOFF_PROMPT.format(
-            skill_path=plan_skill_path, error=strings.HINT_ERROR_SHOWN_ABOVE
+            skill=entry_skill.name, skill_path=plan_skill_path, error=strings.HINT_ERROR_SHOWN_ABOVE
         )
 
     if interactive and _agent_launchable(agent):
@@ -280,21 +335,42 @@ def run(args: argparse.Namespace) -> None:
     )
 
 
-def _finalize_agent(project_dir: Path, scaffold: str, args: argparse.Namespace, *, verbose: bool) -> str:
-    """Resolve the agent (prompting unless --agent/--setup-only set it) and lay down its AI files."""
-    agent = args.agent or (RECOMMENDED.agent if args.setup_only else choose_agent())
-    with substep(
-        strings.MSG_ADDING_AGENT_FILES.format(agent=agent),
-        strings.MSG_ADDED_AGENT_FILES.format(agent=agent),
-        verbose=verbose,
-    ):
-        overlay_agent(project_dir, scaffold=scaffold, agent=agent)
-    return agent
+def _init_workspace(
+    dlthub: str, project_dir: Path, env: dict[str, str], name: str, args: argparse.Namespace, *, interactive: bool
+) -> None:
+    """Runs `dlthub init`, letting dlt pick the coding agent unless `--agent` names it."""
+    validate_target_dir(project_dir)
+    try:
+        project_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WorkspaceError(strings.ERROR_WRITE_FAILED.format(path=project_dir, reason=exc)) from exc
+    try:
+        _run_init(dlthub, init_step(name, args.agent), project_dir, env, verbose=args.verbose)
+    except AgentNotSelectedError as exc:
+        agent = _choose_agent_after_autoselect(exc.output, args, interactive=interactive)
+        _run_init(dlthub, init_step(name, agent), project_dir, env, verbose=args.verbose)
 
 
-def _entry_skill_path(project_dir: Path, agent: str) -> Path:
-    """Absolute path to the bundled entry skill for ``agent`` in the workspace."""
-    return project_dir / AGENT_SKILLS_DIR[agent] / ONE_SHOT_ENTRY_SKILL
+def _run_init(dlthub: str, step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool) -> None:
+    with substep(strings.MSG_CREATING_WORKSPACE, strings.MSG_WORKSPACE_CREATED, verbose=verbose):
+        _run_dlthub(dlthub, step, project_dir, env, verbose=verbose)
+
+
+def _run_dlthub(dlthub: str, step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool) -> None:
+    returncode, output = run_step(dlthub, step, project_dir, env, verbose=verbose)
+    raise_on_failure(step, returncode, output, project_dir)
+
+
+def _choose_agent_after_autoselect(output: str, args: argparse.Namespace, *, interactive: bool) -> str:
+    """The agent to set up when dlt could not pick it."""
+    if args.setup_only:
+        return RECOMMENDED.agent
+    if not interactive:
+        raise WorkspaceError(
+            strings.ERROR_NO_AGENT_NON_INTERACTIVE.format(reason=output.strip() or strings.HINT_ERROR_SHOWN_ABOVE)
+        )
+    print_agent_not_selected(output.strip())
+    return choose_agent()
 
 
 def _agent_launchable(agent: str) -> bool:
@@ -320,16 +396,21 @@ def _launch_agent(project_dir: Path, agent: str, *, prompt: str) -> bool:
     return True
 
 
-def _login_and_connect_playground(uv_executable: str, project_dir: Path, *, verbose: bool) -> None:
+def _login_and_connect_playground(uv_executable: str, project_dir: Path, *, verbose: bool, interactive: bool) -> None:
     """Log in and bind the playground workspace, the setup the entry skill assumes is done."""
-    with substep(strings.MSG_CONNECTING_DLTHUB, strings.MSG_CONNECTED_DLTHUB, verbose=verbose):
-        run_uv_command(uv_executable, project_dir, ["run", "dlthub", "login"], verbose=verbose)
+    # connect can show a picker of workspaces: on a terminal it runs attached to it, elsewhere it
+    # fails instead of waiting for input that nobody sees, and its error goes into the hand-off prompt
+    attached = verbose or interactive
+    flags = [] if attached else ["--non-interactive"]
+    with substep(strings.MSG_CONNECTING_DLTHUB, strings.MSG_CONNECTED_DLTHUB, verbose=True):
+        # login prints the URL to open, or without a browser the device code that the calling agent passes on
+        run_uv_command(uv_executable, project_dir, ["run", "dlthub", *flags, "login"], verbose=True)
         # The account always has a playground workspace, so connect without --create.
         run_uv_command(
             uv_executable,
             project_dir,
-            ["run", "dlthub", "workspace", "connect", PLAYGROUND_WORKSPACE],
-            verbose=verbose,
+            ["run", "dlthub", *flags, "workspace", "connect", PLAYGROUND_WORKSPACE],
+            verbose=attached,
         )
 
 

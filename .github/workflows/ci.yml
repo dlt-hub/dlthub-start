@@ -4,11 +4,11 @@ on:
   pull_request:
   push:
     branches:
-      - main
+      - devel
 
 jobs:
   # POSIX runners: Ubuntu + macOS. GNU make is available, so `make ci` runs
-  # the full chain (compile, lint, unit tests, e2e, check-ai, build).
+  # the full chain (lint, unit tests, e2e, lock checks, build).
   posix:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -32,9 +32,6 @@ jobs:
 
       - name: Lint + type-check
         run: make lint-ci
-
-      - name: Compile
-        run: make compile
 
       - name: Unit tests
         run: make test
@@ -66,15 +63,15 @@ jobs:
 
       - name: Lint + type-check
         run: |
-          uv run ruff format --check src tests tests_integration scripts
-          uv run ruff check src tests tests_integration scripts
-          uv run mypy src tests tests_integration scripts
+          uv run ruff format --check src tests tests_integration
+          uv run ruff check src tests tests_integration
+          uv run mypy src tests tests_integration
 
       - name: Unit tests
-        run: uv run python -m unittest discover -s tests -t .
+        run: uv run pytest tests
 
       - name: Integration tests
-        run: uv run python -m unittest discover -s tests_integration -t .
+        run: uv run pytest tests_integration
 
       - name: Build wheel
         run: uv build
@@ -96,28 +93,3 @@ jobs:
       - name: Verify lockfile is in sync with pyproject.toml
         run: make lock-check
 
-      - name: Verify bundled workspace lockfile is in sync with its pyproject.toml
-        run: make scaffold-lock-check
-
-      - name: Verify bundled workspace covers Batch/Marimo/Dashboard launcher deps
-        run: make scaffold-launcher-deps-check
-
-  check-ai:
-    name: AI workbench drift
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
-        with:
-          python-version: "3.13"
-          enable-cache: true
-
-      - name: Install dependencies
-        run: uv sync --extra dev --frozen
-
-      - name: Regenerate + diff
-        run: make check-ai

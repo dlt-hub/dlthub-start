@@ -1,59 +1,52 @@
-from __future__ import annotations
-
 import subprocess
-import tempfile
-import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
+import pytest
+
+from create_dlthub_workspace import uv
 from create_dlthub_workspace.errors import UvError
-from create_dlthub_workspace.uv import (
-    execute_uv_install,
-    find_uv,
-    run_uv_command,
-    run_uv_sync,
-)
+from create_dlthub_workspace.uv import execute_uv_install, find_uv, run_uv_command, run_uv_sync
 
 
-class UvTests(unittest.TestCase):
-    @patch.dict(
-        "os.environ",
-        {
-            "VIRTUAL_ENV": "/parent/.venv",
-            "CONDA_PREFIX": "/parent/conda",
-            "PYTHONPATH": "src",
-            "UV_CACHE_DIR": "/tmp/uv-cache",
-        },
-    )
-    @patch("subprocess.run")
-    def test_run_uv_sync_drops_parent_python_environment(self, subprocess_run: MagicMock) -> None:
-        run_uv_sync("/usr/local/bin/uv", project_dir=Path("/tmp/workspace"))
+@pytest.fixture
+def subprocess_run(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    mock = MagicMock()
+    monkeypatch.setattr(uv.subprocess, "run", mock)
+    return mock
 
-        env = subprocess_run.call_args.kwargs["env"]
-        self.assertNotIn("VIRTUAL_ENV", env)
-        self.assertNotIn("CONDA_PREFIX", env)
-        self.assertNotIn("PYTHONPATH", env)
-        self.assertEqual(env["UV_CACHE_DIR"], "/tmp/uv-cache")
 
-    @patch("subprocess.run")
-    def test_run_uv_command_executes_in_project_directory(self, subprocess_run: MagicMock) -> None:
-        run_uv_command(
-            "/usr/local/bin/uv",
-            project_dir=Path("/tmp/workspace"),
-            args=["run", "dlthub", "--version"],
-        )
+def test_run_uv_sync_drops_the_parent_python_environment(
+    monkeypatch: pytest.MonkeyPatch, subprocess_run: MagicMock
+) -> None:
+    monkeypatch.setenv("VIRTUAL_ENV", "/parent/.venv")
+    monkeypatch.setenv("CONDA_PREFIX", "/parent/conda")
+    monkeypatch.setenv("PYTHONPATH", "src")
+    monkeypatch.setenv("UV_CACHE_DIR", "/tmp/uv-cache")
 
-        subprocess_run.assert_called_once()
-        self.assertEqual(subprocess_run.call_args.args[0], ["/usr/local/bin/uv", "run", "dlthub", "--version"])
-        self.assertEqual(subprocess_run.call_args.kwargs["cwd"], Path("/tmp/workspace"))
+    run_uv_sync("/usr/local/bin/uv", project_dir=Path("/tmp/workspace"))
 
-    @patch("create_dlthub_workspace.uv.subprocess.Popen")
-    def test_run_uv_command_streams_each_line_to_callback(self, popen: MagicMock) -> None:
-        process = popen.return_value
-        process.stdout.__enter__.return_value = iter(["loading source\n", "1000 rows\n"])
-        process.wait.return_value = 0
-        lines: list[str] = []
+    env = subprocess_run.call_args.kwargs["env"]
+    assert not {"VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH"} & set(env)
+    assert env["UV_CACHE_DIR"] == "/tmp/uv-cache"
 
+
+def test_run_uv_command_runs_in_the_project_directory(subprocess_run: MagicMock) -> None:
+    run_uv_command("/usr/local/bin/uv", project_dir=Path("/tmp/workspace"), args=["run", "dlthub", "--version"])
+
+    assert subprocess_run.call_args.args[0] == ["/usr/local/bin/uv", "run", "dlthub", "--version"]
+    assert subprocess_run.call_args.kwargs["cwd"] == Path("/tmp/workspace")
+
+
+@pytest.mark.parametrize("returncode", [pytest.param(0, id="success"), pytest.param(1, id="failure")])
+def test_run_uv_command_streams_each_line(monkeypatch: pytest.MonkeyPatch, returncode: int) -> None:
+    popen = MagicMock()
+    popen.return_value.stdout.__enter__.return_value = iter(["loading source\n", "1000 rows\n"])
+    popen.return_value.wait.return_value = returncode
+    monkeypatch.setattr(uv.subprocess, "Popen", popen)
+    lines: list[str] = []
+
+    def stream() -> None:
         run_uv_command(
             "/usr/local/bin/uv",
             project_dir=Path("/tmp/workspace"),
@@ -62,97 +55,60 @@ class UvTests(unittest.TestCase):
             on_line=lines.append,
         )
 
-        # Lines are delivered as they arrive, newline-stripped.
-        self.assertEqual(lines, ["loading source", "1000 rows"])
-        # The child runs with color disabled so the caller can recolor uniformly.
-        self.assertEqual(popen.call_args.kwargs["env"]["NO_COLOR"], "1")
-        self.assertIs(popen.call_args.kwargs["stderr"], subprocess.STDOUT)
-
-    @patch("create_dlthub_workspace.uv.subprocess.Popen")
-    def test_run_uv_command_stream_raises_on_nonzero_exit(self, popen: MagicMock) -> None:
-        process = popen.return_value
-        process.stdout.__enter__.return_value = iter(["boom\n"])
-        process.wait.return_value = 1
-
-        with self.assertRaises(UvError):
-            run_uv_command(
-                "/usr/local/bin/uv",
-                project_dir=Path("/tmp/workspace"),
-                args=["run", "dlthub", "run", "--follow", "load_sample_shop"],
-                stream=True,
-                on_line=lambda _line: None,
-            )
+    if returncode:
+        with pytest.raises(UvError):
+            stream()
+    else:
+        stream()
+    assert lines == ["loading source", "1000 rows"]
+    # the child runs without color so the caller can recolor uniformly
+    assert popen.call_args.kwargs["env"]["NO_COLOR"] == "1"
+    assert popen.call_args.kwargs["stderr"] is subprocess.STDOUT
 
 
-class FindUvTests(unittest.TestCase):
-    @patch("create_dlthub_workspace.uv.shutil.which", return_value="/usr/local/bin/uv")
-    def test_returns_path_when_uv_is_on_path(self, _which: MagicMock) -> None:
-        self.assertEqual(find_uv(), "/usr/local/bin/uv")
-
-    @patch("create_dlthub_workspace.uv.shutil.which", return_value=None)
-    def test_falls_back_to_common_install_paths(self, _which: MagicMock) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            candidate = Path(tmpdir) / "uv"
-            candidate.touch()
-            with patch(
-                "create_dlthub_workspace.uv._common_uv_paths",
-                return_value=(candidate,),
-            ):
-                self.assertEqual(find_uv(), str(candidate))
-
-    @patch(
-        "create_dlthub_workspace.uv._common_uv_paths",
-        return_value=(Path("/nonexistent/uv"),),
+def test_run_uv_sync_raises_with_the_captured_output(subprocess_run: MagicMock) -> None:
+    subprocess_run.side_effect = subprocess.CalledProcessError(
+        returncode=1, cmd=["uv", "sync"], stderr=b"resolution failed: package not found"
     )
-    @patch("create_dlthub_workspace.uv.shutil.which", return_value=None)
-    def test_returns_none_when_uv_absent_everywhere(
-        self,
-        _which: MagicMock,
-        _paths: MagicMock,
-    ) -> None:
-        self.assertIsNone(find_uv())
+
+    with pytest.raises(UvError) as exc_info:
+        run_uv_sync("/usr/local/bin/uv", project_dir=Path("/tmp/workspace"))
+
+    assert "exit code 1" in str(exc_info.value)
+    assert "resolution failed" in str(exc_info.value)
 
 
-class ExecuteUvInstallTests(unittest.TestCase):
-    @patch("create_dlthub_workspace.uv.find_uv", return_value="/usr/local/bin/uv")
-    @patch("create_dlthub_workspace.uv.install_uv")
-    def test_returns_path_when_uv_is_findable_after_install(
-        self,
-        install_uv: MagicMock,
-        _find_uv: MagicMock,
-    ) -> None:
-        self.assertEqual(execute_uv_install(), "/usr/local/bin/uv")
-        install_uv.assert_called_once()
+def test_find_uv_prefers_the_uv_that_runs_us(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UV", "/opt/uv/bin/uv")
+    monkeypatch.setattr(uv.shutil, "which", lambda _: "/usr/local/bin/uv")
+    assert find_uv() == "/opt/uv/bin/uv"
 
-    @patch("create_dlthub_workspace.uv.find_uv", return_value=None)
-    @patch("create_dlthub_workspace.uv.install_uv")
-    def test_raises_uv_error_when_uv_still_missing_after_install(
-        self,
-        _install_uv: MagicMock,
-        _find_uv: MagicMock,
-    ) -> None:
-        with self.assertRaises(UvError):
+
+def test_find_uv_looks_on_path_then_in_install_locations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("UV", raising=False)
+    monkeypatch.setattr(uv.shutil, "which", lambda _: "/usr/local/bin/uv")
+    assert find_uv() == "/usr/local/bin/uv"
+
+    monkeypatch.setattr(uv.shutil, "which", lambda _: None)
+    candidate = tmp_path / "uv"
+    monkeypatch.setattr(uv, "_common_uv_paths", lambda: (tmp_path / "missing", candidate))
+    assert find_uv() is None
+    candidate.touch()
+    assert find_uv() == str(candidate)
+
+
+@pytest.mark.parametrize(
+    "found, raises",
+    [pytest.param("/usr/local/bin/uv", False, id="found"), pytest.param(None, True, id="still-missing")],
+)
+def test_execute_uv_install(monkeypatch: pytest.MonkeyPatch, found: str | None, raises: bool) -> None:
+    install_uv = MagicMock()
+    monkeypatch.setattr(uv, "install_uv", install_uv)
+    monkeypatch.setattr(uv, "find_uv", lambda: found)
+
+    if raises:
+        with pytest.raises(UvError):
             execute_uv_install()
-
-
-class RunUvSubprocessFailureTests(unittest.TestCase):
-    @patch("subprocess.run")
-    def test_run_uv_sync_raises_uv_error_on_subprocess_failure(
-        self,
-        subprocess_run: MagicMock,
-    ) -> None:
-        subprocess_run.side_effect = subprocess.CalledProcessError(
-            returncode=1,
-            cmd=["uv", "sync"],
-            stderr=b"resolution failed: package not found",
-        )
-
-        with self.assertRaises(UvError) as cm:
-            run_uv_sync("/usr/local/bin/uv", project_dir=Path("/tmp/workspace"))
-
-        self.assertIn("exit code 1", str(cm.exception))
-        self.assertIn("resolution failed", str(cm.exception))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    else:
+        assert execute_uv_install() == found
+    install_uv.assert_called_once()

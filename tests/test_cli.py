@@ -1,415 +1,472 @@
-"""Tests for the CLI entrypoint: argparse surface + the linear run() orchestration."""
-
-from __future__ import annotations
-
 import argparse
-import contextlib
-import io
-import unittest
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
-from unittest.mock import MagicMock, patch
+from typing import Any
+from unittest.mock import MagicMock
 
-from create_dlthub_workspace import strings
-from create_dlthub_workspace.cli import _entry_skill_path, _launch_agent, build_parser, main, run
-from create_dlthub_workspace.config import PLAYGROUND_WORKSPACE, RECOMMENDED
-from create_dlthub_workspace.errors import UvError, WorkspaceDirectoryNotEmptyError, WorkspaceError
+import pytest
+
+from create_dlthub_workspace import cli, strings, telemetry
+from create_dlthub_workspace.cli import _launch_agent, build_parser, main, run
+from create_dlthub_workspace.config import ONE_SHOT_TOOLKIT, PLAYGROUND_WORKSPACE, RECOMMENDED
+from create_dlthub_workspace.dlthub import WORKSPACE_MARKER, DlthubStep, EntrySkill
+from create_dlthub_workspace.errors import (
+    DlthubCommandError,
+    UvError,
+    WorkspaceDirectoryNotEmptyError,
+    WorkspaceError,
+)
 from create_dlthub_workspace.scaffold import TargetResolution
 
-_HANDOFF_PROMPT = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(
-    skill_path=_entry_skill_path(Path("/tmp/test_workspace"), "claude")
+ENTRY_SKILL = EntrySkill(
+    agent="claude", name="deploy-run-sample-pipeline", path=Path(".claude/skills/deploy-run-sample-pipeline")
 )
-_SETUP_ERROR = "dlthub login blew up"
-_RESOLVE_PROMPT = strings.CMD_RESOLVE_HANDOFF_PROMPT.format(
-    skill_path=_entry_skill_path(Path("/tmp/test_workspace"), "claude"),
-    error=_SETUP_ERROR,
-)
+SETUP_ERROR = "dlthub login blew up"
+AUTOSELECT_ERROR = "ERROR: Multiple AI coding agents detected: claude, cursor. Use --agent to specify one."
 
 
-@contextlib.contextmanager
-def _silenced() -> Iterator[None]:
-    """Suppress stdout + stderr noise from argparse errors and rich.console."""
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        yield
+@dataclass
+class Flow:
+    """The side effects of `run` as mocks, and the outcomes of the `dlthub init` calls."""
+
+    project_dir: Path
+    mocks: dict[str, MagicMock]
+    init_outcomes: list[tuple[int, str, bool]] = field(default_factory=list)
+    """(exit code, output, writes the workspace) of the next `dlthub init` calls. Empty means success."""
+    steps: list[DlthubStep] = field(default_factory=list)
+
+    def __getitem__(self, name: str) -> MagicMock:
+        return self.mocks[name]
+
+    def init_args(self) -> list[list[str]]:
+        return [step.args for step in self.steps if step.name == "init"]
+
+    def handoff_prompt(self) -> str:
+        return strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(
+            skill=ENTRY_SKILL.name, skill_path=self.project_dir / ENTRY_SKILL.path
+        )
+
+    def resolve_prompt(self) -> str:
+        return strings.CMD_RESOLVE_HANDOFF_PROMPT.format(
+            skill=ENTRY_SKILL.name, skill_path=self.project_dir / ENTRY_SKILL.path, error=SETUP_ERROR
+        )
 
 
-class BuildParserTests(unittest.TestCase):
-    def test_project_dir_is_optional_positional(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args([])
-        self.assertIsNone(args.project_dir)
-
-    def test_rejects_unknown_agent(self) -> None:
-        parser = build_parser()
-        with _silenced(), self.assertRaises(SystemExit):
-            parser.parse_args(["my_workspace", "--agent", "not-an-agent"])
-
-    def test_setup_only_flag_parses_to_true(self) -> None:
-        # --setup-only stays functional for tests/CI even though it's hidden from --help.
-        parser = build_parser()
-        args = parser.parse_args(["my_workspace", "--setup-only"])
-        self.assertTrue(args.setup_only)
-
-    def test_setup_only_defaults_to_false(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["my_workspace"])
-        self.assertFalse(args.setup_only)
-
-    def test_testing_shortcuts_are_hidden_from_help(self) -> None:
-        help_text = build_parser().format_help()
-        self.assertNotIn("--setup-only", help_text)
-        self.assertNotIn("--scaffold-only", help_text)
-
-    def test_scaffold_only_flag_parses_to_true(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["my_workspace", "--scaffold-only"])
-        self.assertTrue(args.scaffold_only)
-
-    def test_agent_parses_single_value(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["my_workspace", "--agent", "claude"])
-        self.assertEqual(args.agent, "claude")
-
-    def test_agent_defaults_to_none(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["my_workspace"])
-        self.assertIsNone(args.agent)
-
-
-class MainExitCodeTests(unittest.TestCase):
-    @patch("create_dlthub_workspace.cli.run")
-    def test_returns_zero_on_success(self, _run: MagicMock) -> None:
-        with _silenced():
-            self.assertEqual(main(["my_workspace"]), 0)
-
-    @patch("create_dlthub_workspace.cli.run")
-    def test_returns_one_on_workspace_error(self, run: MagicMock) -> None:
-        run.side_effect = WorkspaceError("boom")
-        with _silenced():
-            self.assertEqual(main(["my_workspace"]), 1)
-
-    @patch("create_dlthub_workspace.cli.run")
-    def test_returns_130_on_keyboard_interrupt(self, run: MagicMock) -> None:
-        run.side_effect = KeyboardInterrupt
-        with _silenced():
-            self.assertEqual(main(["my_workspace"]), 130)
-
-    @patch("create_dlthub_workspace.cli.print_dir_not_empty")
-    @patch("create_dlthub_workspace.cli.run")
-    def test_returns_two_and_renders_panel_on_dir_not_empty(
-        self, run: MagicMock, print_dir_not_empty: MagicMock
-    ) -> None:
-        target = Path("/tmp/occupied")
-        run.side_effect = WorkspaceDirectoryNotEmptyError(target)
-        with _silenced():
-            self.assertEqual(main(["my_workspace"]), 2)
-        print_dir_not_empty.assert_called_once_with(target)
-
-    @patch("create_dlthub_workspace.cli.run")
-    def test_unexpected_exception_is_caught_not_raised(self, run: MagicMock) -> None:
-        run.side_effect = RuntimeError("kaboom")
-        with _silenced():
-            self.assertEqual(main(["my_workspace"]), 1)
-
-
-def _make_args(**overrides: object) -> argparse.Namespace:
-    """Mirror what argparse produces; tests override individual fields."""
-    defaults: dict[str, object] = {
-        "project_dir": "/tmp/test_workspace",
-        "agent": None,
-        "api_base_url": None,
-        "auth_base_url": None,
-        "dlthub_client_source": None,
-        "setup_only": False,
-        "verbose": False,
-        "scaffold_only": False,
-    }
-    defaults.update(overrides)
-    return argparse.Namespace(**defaults)
-
-
-# Every side-effecting step run() calls, patched so tests exercise only control flow.
-_STEP_TARGETS = (
-    "copy_scaffold",
-    "overlay_agent",
-    "apply_workspace_name",
+_MOCKED = (
     "resolve_workspace_target",
     "find_uv",
     "confirm",
     "choose_agent",
     "stdin_is_interactive",
     "execute_uv_install",
+    "find_dlthub",
+    "copy_sample_code",
+    "apply_sample_settings",
+    "apply_runtime_base_urls",
+    "apply_dlthub_client_source",
     "run_uv_sync",
     "run_uv_command",
+    "read_installed_agent",
+    "read_installed_entry_skill",
     "copy_to_clipboard",
     "_agent_launchable",
     "_launch_agent",
     "print_banner",
     "print_created_tree",
     "print_next_steps",
+    "err_console",
 )
 
 
-class RunFlowTests(unittest.TestCase):
-    """run() orchestration: uv → scaffold + deps → login/connect → agent files → hand-off."""
+@pytest.fixture
+def flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Flow:
+    project_dir = tmp_path / "test_workspace"
+    mocks = {name: MagicMock(name=name) for name in _MOCKED}
+    for name, mock in mocks.items():
+        monkeypatch.setattr(cli, name, mock)
+    result = Flow(project_dir=project_dir, mocks=mocks)
 
-    def setUp(self) -> None:
-        self.m: dict[str, MagicMock] = {}
-        for name in _STEP_TARGETS:
-            patcher = patch(f"create_dlthub_workspace.cli.{name}")
-            self.m[name] = patcher.start()
-            self.addCleanup(patcher.stop)
-        self.m["apply_workspace_name"].return_value = "test-workspace"
-        self.m["find_uv"].return_value = "/usr/local/bin/uv"
-        self.m["confirm"].return_value = True
-        self.m["choose_agent"].return_value = "claude"
-        self.m["stdin_is_interactive"].return_value = True
-        self.m["execute_uv_install"].return_value = "/usr/local/bin/uv"
-        self.m["copy_to_clipboard"].return_value = True
-        self.m["_agent_launchable"].return_value = True
-        self.m["_launch_agent"].return_value = False
-        self.m["resolve_workspace_target"].return_value = TargetResolution(Path("/tmp/test_workspace"), None)
+    def fake_run_step(dlthub: str, step: DlthubStep, cwd: Path, env: dict[str, str], *, verbose: bool = False):
+        result.steps.append(step)
+        if step.name != "init":
+            return 0, ""
+        returncode, output, writes = result.init_outcomes.pop(0) if result.init_outcomes else (0, "", True)
+        if writes:
+            (cwd / WORKSPACE_MARKER).parent.mkdir(parents=True, exist_ok=True)
+            (cwd / WORKSPACE_MARKER).touch()
+        return returncode, output
 
-    def _run(self, **overrides: object) -> None:
-        with _silenced():
-            run(_make_args(**overrides))
-
-    def test_agent_files_added_then_handoff_prompt_shown(self) -> None:
-        order = MagicMock()
-        order.attach_mock(self.m["copy_scaffold"], "copy_scaffold")
-        order.attach_mock(self.m["run_uv_command"], "run_uv_command")
-        order.attach_mock(self.m["overlay_agent"], "overlay_agent")
-
-        self._run()
-
-        names = [c[0] for c in order.mock_calls]
-        self.assertLess(names.index("copy_scaffold"), names.index("run_uv_command"))
-        self.assertLess(names.index("run_uv_command"), names.index("overlay_agent"))
-        # Shared scaffold carries no agent; the overlay supplies it last.
-        self.assertIsNone(self.m["copy_scaffold"].call_args.kwargs["agent"])
-        self.m["overlay_agent"].assert_called_once()
-        self.m["choose_agent"].assert_called_once()
-        self.m["print_next_steps"].assert_called_once()
-        self.assertEqual(
-            self.m["print_next_steps"].call_args.kwargs["agent_prompt"],
-            _HANDOFF_PROMPT,
-        )
-
-    def test_launched_agent_replaces_the_next_steps_panel(self) -> None:
-        self.m["_launch_agent"].return_value = True
-
-        self._run()
-
-        self.m["_launch_agent"].assert_called_once_with(Path("/tmp/test_workspace"), "claude", prompt=_HANDOFF_PROMPT)
-        # A successful launch is the hand-off; the manual fallback is skipped.
-        self.m["copy_to_clipboard"].assert_not_called()
-        self.m["print_next_steps"].assert_not_called()
-
-    def test_declining_launch_copies_and_prints_the_handoff_prompt(self) -> None:
-        self.m["confirm"].return_value = False
-
-        self._run()
-
-        self.m["_launch_agent"].assert_not_called()
-        self.m["copy_to_clipboard"].assert_called_once_with(_HANDOFF_PROMPT)
-        kwargs = self.m["print_next_steps"].call_args.kwargs
-        self.assertEqual(kwargs["agent_prompt"], _HANDOFF_PROMPT)
-        self.assertEqual(kwargs["headline"], strings.TITLE_ALL_SET)
-
-    def test_unlaunchable_agent_skips_the_prompt_and_prints_the_handoff(self) -> None:
-        self.m["_agent_launchable"].return_value = False
-
-        self._run()
-
-        self.m["confirm"].assert_not_called()
-        self.m["_launch_agent"].assert_not_called()
-        self.assertEqual(
-            self.m["print_next_steps"].call_args.kwargs["agent_prompt"],
-            _HANDOFF_PROMPT,
-        )
-
-    def test_login_failure_still_hands_off_with_resolve_prompt(self) -> None:
-        self.m["run_uv_command"].side_effect = UvError(_SETUP_ERROR)
-
-        self._run()
-
-        self.m["overlay_agent"].assert_called_once()
-        self.assertEqual(self.m["_launch_agent"].call_args.kwargs["prompt"], _RESOLVE_PROMPT)
-        kwargs = self.m["print_next_steps"].call_args.kwargs
-        self.assertEqual(kwargs["agent_prompt"], _RESOLVE_PROMPT)
-        self.assertEqual(kwargs["headline"], strings.TITLE_ALMOST_THERE)
-
-    def test_non_interactive_login_failure_prints_resolve_prompt(self) -> None:
-        self.m["stdin_is_interactive"].return_value = False
-        self.m["run_uv_command"].side_effect = UvError(_SETUP_ERROR)
-
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            run(_make_args(agent="claude"))
-        out = buf.getvalue()
-
-        self.m["_launch_agent"].assert_not_called()
-        self.m["print_next_steps"].assert_not_called()
-        self.m["copy_to_clipboard"].assert_not_called()
-        self.assertIn(_RESOLVE_PROMPT, out)
-
-    def test_explicit_agent_skips_the_prompt(self) -> None:
-        self._run(agent="codex")
-        self.m["choose_agent"].assert_not_called()
-        self.assertEqual(self.m["overlay_agent"].call_args.kwargs["agent"], "codex")
-
-    def test_non_interactive_without_agent_fails_fast(self) -> None:
-        self.m["stdin_is_interactive"].return_value = False
-        with self.assertRaises(WorkspaceError):
-            self._run()
-        self.m["copy_scaffold"].assert_not_called()
-
-    def test_non_interactive_with_explicit_agent_proceeds(self) -> None:
-        self.m["stdin_is_interactive"].return_value = False
-        self._run(agent="claude")
-        self.m["choose_agent"].assert_not_called()
-        self.m["overlay_agent"].assert_called_once()
-        self.m["_launch_agent"].assert_not_called()
-        self.m["copy_to_clipboard"].assert_not_called()
-        self.m["print_next_steps"].assert_not_called()
-
-    def test_non_interactive_setup_only_defaults_without_failing(self) -> None:
-        self.m["stdin_is_interactive"].return_value = False
-        self._run(setup_only=True)
-        self.assertEqual(self.m["overlay_agent"].call_args.kwargs["agent"], RECOMMENDED.agent)
-
-    def test_setup_only_skips_handoff_but_adds_agent_files(self) -> None:
-        self._run(setup_only=True)
-        self.m["run_uv_command"].assert_not_called()
-        self.m["choose_agent"].assert_not_called()
-        self.assertEqual(self.m["overlay_agent"].call_args.kwargs["agent"], RECOMMENDED.agent)
-        self.assertIsNone(self.m["print_next_steps"].call_args.kwargs.get("agent_prompt"))
-
-    def test_uv_declined_stops_at_scaffold_only_but_adds_agent_files(self) -> None:
-        self.m["find_uv"].return_value = None
-        self.m["confirm"].return_value = False
-
-        self._run()
-
-        self.m["execute_uv_install"].assert_not_called()
-        self.m["run_uv_sync"].assert_not_called()
-        self.m["overlay_agent"].assert_called_once()
-        self.m["print_next_steps"].assert_called_once()
-        kwargs = self.m["print_next_steps"].call_args.kwargs
-        self.assertIsNone(kwargs.get("agent_prompt"))
-        self.assertTrue(kwargs["needs_uv_install"])
-        self.assertTrue(kwargs["needs_deps"])
-
-    def test_scaffold_only_stops_after_install_but_adds_agent_files(self) -> None:
-        self._run(scaffold_only=True)
-        self.m["run_uv_sync"].assert_not_called()
-        self.m["overlay_agent"].assert_called_once()
-        self.m["print_next_steps"].assert_called_once()
-        kwargs = self.m["print_next_steps"].call_args.kwargs
-        self.assertIsNone(kwargs.get("agent_prompt"))
-        self.assertTrue(kwargs["needs_deps"])
-        self.assertFalse(kwargs.get("needs_uv_install", False))
-
-    def test_login_then_connects_playground(self) -> None:
-        self._run()
-
-        run_uv_command = self.m["run_uv_command"]
-        self.assertEqual(run_uv_command.call_count, 2)
-        login_args = run_uv_command.call_args_list[0].args[2]
-        connect_args = run_uv_command.call_args_list[1].args[2]
-        self.assertEqual(login_args, ["run", "dlthub", "login"])
-        # The account always has a playground workspace, so we connect without --create.
-        self.assertEqual(connect_args, ["run", "dlthub", "workspace", "connect", PLAYGROUND_WORKSPACE])
-        # Login and connect run quietly (output surfaces only on error); nothing streams.
-        self.assertFalse(any(c.kwargs["verbose"] for c in run_uv_command.call_args_list))
-        self.assertFalse(any(c.kwargs.get("stream", False) for c in run_uv_command.call_args_list))
-
-    @patch("create_dlthub_workspace.cli.console")
-    def test_relocation_notice_printed_only_when_relocated(self, console: MagicMock) -> None:
-        def printed_relocation() -> bool:
-            return any("isn't empty" in str(c.args[0]) for c in console.print.call_args_list if c.args)
-
-        self._run()
-        self.assertFalse(printed_relocation())
-
-        console.reset_mock()
-        self.m["resolve_workspace_target"].return_value = TargetResolution(
-            Path("/tmp/here/playground"), Path("/tmp/here")
-        )
-        self._run()
-        self.assertTrue(printed_relocation())
+    monkeypatch.setattr(cli, "run_step", fake_run_step)
+    mocks["resolve_workspace_target"].return_value = TargetResolution(project_dir, None)
+    mocks["find_uv"].return_value = "/usr/local/bin/uv"
+    mocks["confirm"].return_value = True
+    mocks["choose_agent"].return_value = "codex"
+    mocks["stdin_is_interactive"].return_value = True
+    mocks["execute_uv_install"].return_value = "/usr/local/bin/uv"
+    mocks["find_dlthub"].return_value = "/venv/bin/dlthub"
+    mocks["read_installed_agent"].return_value = "claude"
+    mocks["read_installed_entry_skill"].return_value = ENTRY_SKILL
+    mocks["copy_to_clipboard"].return_value = True
+    mocks["_agent_launchable"].return_value = True
+    mocks["_launch_agent"].return_value = False
+    return result
 
 
-class RunNoticeTests(unittest.TestCase):
-    """run() warns (on stderr) when a hidden testing shortcut is used."""
-
-    def _run_with(self, **flags: bool) -> MagicMock:
-        with (
-            patch("create_dlthub_workspace.cli.print_banner"),
-            patch("create_dlthub_workspace.cli.stdin_is_interactive", return_value=True),
-            patch("create_dlthub_workspace.cli.resolve_workspace_target") as resolve,
-            patch("create_dlthub_workspace.cli.validate_scaffold_name"),
-            patch("create_dlthub_workspace.cli.copy_scaffold"),
-            patch("create_dlthub_workspace.cli.overlay_agent"),
-            patch("create_dlthub_workspace.cli.apply_workspace_name", return_value="ws"),
-            patch("create_dlthub_workspace.cli.find_uv", return_value="/usr/local/bin/uv"),
-            patch("create_dlthub_workspace.cli.run_uv_sync"),
-            patch("create_dlthub_workspace.cli.run_uv_command"),
-            patch("create_dlthub_workspace.cli.copy_to_clipboard", return_value=False),
-            patch("create_dlthub_workspace.cli.print_created_tree"),
-            patch("create_dlthub_workspace.cli.confirm", return_value=False),
-            patch("create_dlthub_workspace.cli._launch_agent", return_value=False),
-            patch("create_dlthub_workspace.cli.choose_agent", return_value="claude"),
-            patch("create_dlthub_workspace.cli.print_next_steps"),
-            patch("create_dlthub_workspace.cli.err_console") as err_console,
-            _silenced(),
-        ):
-            resolve.return_value = TargetResolution(Path("/tmp/test_workspace"), None)
-            run(_make_args(**flags))
-        return err_console
-
-    def test_setup_only_prints_testing_notice(self) -> None:
-        self._run_with(setup_only=True).print.assert_called_once()
-
-    def test_scaffold_only_prints_testing_notice(self) -> None:
-        self._run_with(scaffold_only=True).print.assert_called_once()
-
-    def test_both_shortcuts_print_a_single_notice(self) -> None:
-        self._run_with(setup_only=True, scaffold_only=True).print.assert_called_once()
-
-    def test_interactive_run_prints_no_notice(self) -> None:
-        self._run_with().print.assert_not_called()
+def _args(**overrides: Any) -> argparse.Namespace:
+    args = build_parser().parse_args([])
+    for name, value in overrides.items():
+        setattr(args, name, value)
+    return args
 
 
-class LaunchAgentTests(unittest.TestCase):
-    """_launch_agent: runs a detected CLI in the workspace, else reports False."""
-
-    @patch("create_dlthub_workspace.cli.subprocess.run")
-    @patch("create_dlthub_workspace.cli.shutil.which", return_value="/usr/local/bin/claude")
-    def test_runs_detected_cli_seeded_with_prompt(self, _which: MagicMock, run_cmd: MagicMock) -> None:
-        with _silenced():
-            launched = _launch_agent(Path("/tmp/ws"), "claude", prompt="do the thing")
-
-        self.assertTrue(launched)
-        run_cmd.assert_called_once_with(["/usr/local/bin/claude", "do the thing"], cwd=Path("/tmp/ws"), check=False)
-
-    @patch("create_dlthub_workspace.cli.subprocess.run")
-    @patch("create_dlthub_workspace.cli.shutil.which", return_value=None)
-    def test_returns_false_when_cli_not_on_path(self, _which: MagicMock, run_cmd: MagicMock) -> None:
-        self.assertFalse(_launch_agent(Path("/tmp/ws"), "claude", prompt="x"))
-        run_cmd.assert_not_called()
-
-    @patch("create_dlthub_workspace.cli.shutil.which")
-    def test_returns_false_for_agent_without_launch_command(self, which: MagicMock) -> None:
-        self.assertFalse(_launch_agent(Path("/tmp/ws"), "cursor", prompt="x"))
-        which.assert_not_called()
-
-    @patch("create_dlthub_workspace.cli.subprocess.run", side_effect=OSError("exec failed"))
-    @patch("create_dlthub_workspace.cli.shutil.which", return_value="/usr/local/bin/claude")
-    def test_returns_false_when_spawn_fails(self, _which: MagicMock, _run: MagicMock) -> None:
-        with _silenced():
-            self.assertFalse(_launch_agent(Path("/tmp/ws"), "claude", prompt="x"))
+def test_parser_defaults_and_hidden_testing_shortcuts() -> None:
+    args = build_parser().parse_args([])
+    assert args.project_dir is None
+    assert args.agent is None
+    assert not args.setup_only and not args.scaffold_only
+    help_text = build_parser().format_help()
+    assert "--setup-only" not in help_text and "--scaffold-only" not in help_text
+    shortcuts = build_parser().parse_args(["ws", "--setup-only", "--scaffold-only"])
+    assert shortcuts.setup_only and shortcuts.scaffold_only
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_parser_takes_only_the_agents_of_the_one_shot_toolkit(capsys) -> None:
+    assert build_parser().parse_args(["ws", "--agent", "codex"]).agent == "codex"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["ws", "--agent", "windsurf"])
+
+
+@pytest.mark.parametrize(
+    "raised, expected",
+    [
+        pytest.param(None, 0, id="success"),
+        pytest.param(WorkspaceError("boom"), 1, id="workspace-error"),
+        pytest.param(KeyboardInterrupt(), 130, id="cancelled"),
+        pytest.param(RuntimeError("kaboom"), 1, id="unexpected-error"),
+        pytest.param(WorkspaceDirectoryNotEmptyError(Path("/tmp/occupied")), 2, id="dir-not-empty"),
+        pytest.param(DlthubCommandError("init", 255, "ERROR: boom"), 255, id="dlthub-command"),
+    ],
+)
+def test_main_exit_codes(monkeypatch: pytest.MonkeyPatch, raised: BaseException | None, expected: int) -> None:
+    monkeypatch.setattr(cli, "run", MagicMock(side_effect=raised))
+    assert main(["my_workspace", "--no-telemetry"]) == expected
+
+
+def test_main_records_the_failed_dlthub_step(monkeypatch: pytest.MonkeyPatch, render) -> None:
+    error = DlthubCommandError("toolkit install", 1, "ERROR: harness unreachable", hint="finish it by hand")
+    monkeypatch.setattr(cli, "run", MagicMock(side_effect=error))
+    track_run = MagicMock()
+    monkeypatch.setattr(telemetry, "track_run", track_run)
+
+    returncode, output = render(lambda: main(["my_workspace"]))
+
+    assert returncode == 1
+    assert telemetry._properties["failed_step"] == "toolkit install"
+    track_run.assert_called_once_with("failed", error_code="DlthubCommandError")
+    assert "dlthub toolkit install failed (exit 1)" in output
+    assert "ERROR: harness unreachable" in output
+    assert "finish it by hand" in output
+
+
+def test_lets_dlt_pick_the_agent_then_installs_the_toolkit_and_hands_off(flow: Flow) -> None:
+    run(_args())
+
+    assert flow.init_args() == [
+        ["--non-interactive", "-y", "init", "--name", "test-workspace", "--dependencies", "pyproject", "--agent"]
+    ]
+    assert [step.name for step in flow.steps] == ["init", "toolkit install"]
+    assert flow.steps[-1].args[-4:] == ["ai", "toolkit", "install", ONE_SHOT_TOOLKIT]
+    flow["choose_agent"].assert_not_called()
+    flow["copy_sample_code"].assert_called_once_with(flow.project_dir, scaffold=RECOMMENDED.scaffold)
+    flow["apply_sample_settings"].assert_called_once_with(flow.project_dir)
+    flow["run_uv_sync"].assert_called_once()
+    assert flow["print_next_steps"].call_args.kwargs["agent_prompt"] == flow.handoff_prompt()
+    assert telemetry._properties["agent"] == "claude"
+    assert "dlt_version" in telemetry._properties
+
+
+def test_explicit_agent_is_passed_to_dlthub_init(flow: Flow) -> None:
+    run(_args(agent="codex"))
+
+    assert flow.init_args()[0][-2:] == ["--agent", "codex"]
+    flow["choose_agent"].assert_not_called()
+
+
+def test_failed_autoselect_asks_for_the_agent_and_runs_init_again(flow: Flow, render) -> None:
+    flow.init_outcomes.append((255, AUTOSELECT_ERROR, False))
+
+    _, output = render(lambda: run(_args()))
+
+    flow["choose_agent"].assert_called_once()
+    assert [args[-1] for args in flow.init_args()] == ["--agent", "codex"]
+    assert strings.MSG_AGENT_NOT_SELECTED in output
+    assert AUTOSELECT_ERROR in output
+
+
+def test_failed_autoselect_without_a_terminal_fails_with_dlts_reason(flow: Flow) -> None:
+    flow["stdin_is_interactive"].return_value = False
+    flow.init_outcomes.append((255, AUTOSELECT_ERROR, False))
+
+    with pytest.raises(WorkspaceError) as exc_info:
+        run(_args())
+
+    assert AUTOSELECT_ERROR in str(exc_info.value)
+    assert "--agent cortex" in str(exc_info.value)
+    assert len(flow.init_args()) == 1
+    flow["copy_sample_code"].assert_not_called()
+
+
+def test_failed_autoselect_under_setup_only_uses_the_recommended_agent(flow: Flow) -> None:
+    flow.init_outcomes.append((255, AUTOSELECT_ERROR, False))
+
+    run(_args(setup_only=True))
+
+    flow["choose_agent"].assert_not_called()
+    assert flow.init_args()[-1][-2:] == ["--agent", RECOMMENDED.agent]
+
+
+@pytest.mark.parametrize(
+    "agent, writes",
+    [
+        pytest.param(None, True, id="autoselect-after-writing"),
+        pytest.param("claude", False, id="explicit-agent"),
+    ],
+)
+def test_other_init_failures_stop_without_asking(flow: Flow, agent: str | None, writes: bool) -> None:
+    flow.init_outcomes.append((255, "ERROR: boom", writes))
+
+    with pytest.raises(DlthubCommandError) as exc_info:
+        run(_args(agent=agent))
+
+    assert exc_info.value.step == "init"
+    assert exc_info.value.output == "ERROR: boom"
+    flow["choose_agent"].assert_not_called()
+    assert len(flow.init_args()) == 1
+
+
+def test_stops_when_dlt_sets_up_an_agent_without_the_one_shot_toolkit(flow: Flow) -> None:
+    flow["read_installed_agent"].return_value = "windsurf"
+
+    with pytest.raises(WorkspaceError) as exc_info:
+        run(_args())
+
+    assert "windsurf" in str(exc_info.value)
+    assert [step.name for step in flow.steps] == ["init"]
+    flow["copy_sample_code"].assert_not_called()
+
+
+def test_installs_the_toolkits_from_the_given_harness(flow: Flow, tmp_path: Path) -> None:
+    harness = tmp_path / "harness"
+    harness.mkdir()
+
+    run(_args(harness_location=str(harness), harness_branch="devel"))
+
+    assert [step.name for step in flow.steps] == ["init", "ai init", "toolkit install"]
+    assert flow.steps[1].args[-6:] == ["init", "--location", str(harness), "--branch", "devel", "--overwrite"]
+    assert "--location" not in flow.steps[2].args
+
+
+def test_failed_toolkit_install_says_how_to_finish(flow: Flow, monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing_toolkit(dlthub: str, step: DlthubStep, cwd: Path, env: dict[str, str], *, verbose: bool = False):
+        if step.name == "init":
+            (cwd / WORKSPACE_MARKER).parent.mkdir(parents=True, exist_ok=True)
+            (cwd / WORKSPACE_MARKER).touch()
+            return 0, ""
+        return 1, "ERROR: harness unreachable"
+
+    monkeypatch.setattr(cli, "run_step", failing_toolkit)
+
+    with pytest.raises(DlthubCommandError) as exc_info:
+        run(_args())
+
+    assert exc_info.value.step == "toolkit install"
+    assert exc_info.value.hint == strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=ONE_SHOT_TOOLKIT)
+    flow["copy_sample_code"].assert_not_called()
+
+
+def test_applies_non_prod_settings_only_when_given(flow: Flow) -> None:
+    run(_args())
+    flow["apply_runtime_base_urls"].assert_not_called()
+    flow["apply_dlthub_client_source"].assert_not_called()
+
+    second_dir = flow.project_dir.with_name("second")
+    flow["resolve_workspace_target"].return_value = TargetResolution(second_dir, None)
+    run(_args(api_base_url="https://api.dlthub.dev", dlthub_client_source="/src/cli"))
+    flow["apply_runtime_base_urls"].assert_called_once_with(
+        second_dir, api_base_url="https://api.dlthub.dev", auth_base_url=None
+    )
+    flow["apply_dlthub_client_source"].assert_called_once_with(second_dir, "/src/cli")
+
+
+def test_launched_agent_replaces_the_next_steps_panel(flow: Flow) -> None:
+    flow["_launch_agent"].return_value = True
+
+    run(_args())
+
+    flow["_launch_agent"].assert_called_once_with(flow.project_dir, "claude", prompt=flow.handoff_prompt())
+    flow["copy_to_clipboard"].assert_not_called()
+    flow["print_next_steps"].assert_not_called()
+
+
+def test_declining_launch_copies_and_prints_the_handoff_prompt(flow: Flow) -> None:
+    flow["confirm"].return_value = False
+
+    run(_args())
+
+    flow["_launch_agent"].assert_not_called()
+    flow["copy_to_clipboard"].assert_called_once_with(flow.handoff_prompt())
+    kwargs = flow["print_next_steps"].call_args.kwargs
+    assert kwargs["agent_prompt"] == flow.handoff_prompt()
+    assert kwargs["headline"] == strings.TITLE_ALL_SET
+
+
+def test_unlaunchable_agent_skips_the_prompt_and_prints_the_handoff(flow: Flow) -> None:
+    flow["_agent_launchable"].return_value = False
+
+    run(_args())
+
+    flow["confirm"].assert_not_called()
+    flow["_launch_agent"].assert_not_called()
+    assert flow["print_next_steps"].call_args.kwargs["agent_prompt"] == flow.handoff_prompt()
+
+
+def test_login_failure_still_hands_off_with_resolve_prompt(flow: Flow) -> None:
+    flow["run_uv_command"].side_effect = UvError(SETUP_ERROR)
+
+    run(_args())
+
+    assert flow["_launch_agent"].call_args.kwargs["prompt"] == flow.resolve_prompt()
+    kwargs = flow["print_next_steps"].call_args.kwargs
+    assert kwargs["agent_prompt"] == flow.resolve_prompt()
+    assert kwargs["headline"] == strings.TITLE_ALMOST_THERE
+
+
+def test_non_interactive_run_prints_the_handoff_prompt(flow: Flow, render) -> None:
+    flow["stdin_is_interactive"].return_value = False
+    flow["run_uv_command"].side_effect = UvError(SETUP_ERROR)
+
+    _, output = render(lambda: run(_args()))
+
+    flow["_launch_agent"].assert_not_called()
+    flow["print_next_steps"].assert_not_called()
+    flow["copy_to_clipboard"].assert_not_called()
+    assert flow.resolve_prompt() in output
+
+
+def test_setup_only_skips_login_and_handoff(flow: Flow) -> None:
+    run(_args(setup_only=True))
+
+    flow["run_uv_command"].assert_not_called()
+    flow["run_uv_sync"].assert_called_once()
+    assert flow["print_next_steps"].call_args.kwargs.get("agent_prompt") is None
+
+
+def test_uv_declined_still_creates_the_workspace(flow: Flow) -> None:
+    flow["find_uv"].return_value = None
+    flow["confirm"].return_value = False
+
+    run(_args())
+
+    flow["execute_uv_install"].assert_not_called()
+    flow["run_uv_sync"].assert_not_called()
+    flow["copy_sample_code"].assert_called_once()
+    kwargs = flow["print_next_steps"].call_args.kwargs
+    assert kwargs.get("agent_prompt") is None
+    assert kwargs["needs_uv_install"] and kwargs["needs_deps"]
+
+
+def test_without_a_terminal_a_missing_uv_is_installed_without_asking(flow: Flow, render) -> None:
+    flow["stdin_is_interactive"].return_value = False
+    flow["find_uv"].return_value = None
+
+    _, output = render(lambda: run(_args(agent="claude")))
+
+    flow["confirm"].assert_not_called()
+    flow["execute_uv_install"].assert_called_once()
+    flow["run_uv_sync"].assert_called_once()
+    assert strings.MSG_INSTALLING_UV in output
+
+
+def test_scaffold_only_skips_the_dependency_install(flow: Flow) -> None:
+    run(_args(scaffold_only=True))
+
+    flow["run_uv_sync"].assert_not_called()
+    flow["copy_sample_code"].assert_called_once()
+    kwargs = flow["print_next_steps"].call_args.kwargs
+    assert kwargs.get("agent_prompt") is None
+    assert kwargs["needs_deps"]
+    assert not kwargs.get("needs_uv_install", False)
+
+
+@pytest.mark.parametrize(
+    "interactive, flags",
+    [
+        # on a terminal the login URL and the workspace picker must be visible
+        pytest.param(True, [], id="attached-to-the-terminal"),
+        # without one, a prompt fails instead of waiting for input that nobody sees
+        pytest.param(False, ["--non-interactive"], id="non-interactive"),
+    ],
+)
+def test_login_then_connects_playground(flow: Flow, interactive: bool, flags: list[str]) -> None:
+    flow["stdin_is_interactive"].return_value = interactive
+
+    run(_args())
+
+    login, connect = flow["run_uv_command"].call_args_list
+    assert login.args[2] == ["run", "dlthub", *flags, "login"]
+    # the account always has a playground workspace, so it connects without --create
+    assert connect.args[2] == ["run", "dlthub", *flags, "workspace", "connect", PLAYGROUND_WORKSPACE]
+    # login shows its URL or device code also to a calling agent, a failed connect goes into the hand-off
+    assert login.kwargs["verbose"] is True
+    assert connect.kwargs["verbose"] is interactive
+
+
+def test_relocation_notice_printed_only_when_relocated(flow: Flow, render) -> None:
+    _, output = render(lambda: run(_args()))
+    assert "isn't empty" not in output
+
+    relocated = flow.project_dir.parent / "playground"
+    flow["resolve_workspace_target"].return_value = TargetResolution(relocated, flow.project_dir.parent)
+    _, output = render(lambda: run(_args()))
+    assert "isn't empty" in output
+
+
+@pytest.mark.parametrize(
+    "flags, notices",
+    [
+        pytest.param({"setup_only": True}, 1, id="setup-only"),
+        pytest.param({"scaffold_only": True}, 1, id="scaffold-only"),
+        pytest.param({"setup_only": True, "scaffold_only": True}, 1, id="both"),
+        pytest.param({}, 0, id="none"),
+    ],
+)
+def test_testing_shortcuts_print_one_notice(flow: Flow, flags: dict[str, bool], notices: int) -> None:
+    run(_args(**flags))
+    assert flow["err_console"].print.call_count == notices
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex", "cortex"])
+def test_launch_agent_runs_the_cli_seeded_with_the_prompt(monkeypatch: pytest.MonkeyPatch, agent: str) -> None:
+    run_cmd = MagicMock()
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/local/bin/{name}")
+    monkeypatch.setattr(cli.subprocess, "run", run_cmd)
+
+    assert _launch_agent(Path("/tmp/ws"), agent, prompt="do the thing")
+    run_cmd.assert_called_once_with([f"/usr/local/bin/{agent}", "do the thing"], cwd=Path("/tmp/ws"), check=False)
+
+
+@pytest.mark.parametrize(
+    "agent, which, run_error",
+    [
+        pytest.param("claude", None, None, id="cli-not-on-path"),
+        pytest.param("cursor", "/usr/local/bin/cursor", None, id="no-launch-command"),
+        pytest.param("claude", "/usr/local/bin/claude", OSError("exec failed"), id="spawn-fails"),
+    ],
+)
+def test_launch_agent_reports_when_it_cannot_launch(
+    monkeypatch: pytest.MonkeyPatch, agent: str, which: str | None, run_error: Exception | None
+) -> None:
+    monkeypatch.setattr(cli.shutil, "which", lambda _: which)
+    monkeypatch.setattr(cli.subprocess, "run", MagicMock(side_effect=run_error))
+
+    assert not _launch_agent(Path("/tmp/ws"), agent, prompt="x")

@@ -6,6 +6,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -19,7 +20,8 @@ UV_WINDOWS_INSTALLER = "https://astral.sh/uv/install.ps1"
 
 def find_uv() -> str | None:
     """Find uv on PATH or in the default standalone installer locations."""
-    found = shutil.which("uv")
+    # uv sets `UV` to its own executable for the commands it runs, `uvx` included
+    found = os.environ.get("UV") or shutil.which("uv")
     if found:
         return found
 
@@ -106,11 +108,14 @@ def _run(
     isolated_project: bool = False,
     verbose: bool = False,
 ) -> None:
+    # an attached child writes to the same terminal, after what is buffered here
+    sys.stdout.flush()
+    sys.stderr.flush()
     try:
         subprocess.run(
             command,
             cwd=cwd,
-            env=_isolated_project_env() if isolated_project else None,
+            env=isolated_project_env() if isolated_project else None,
             input=input_bytes,
             check=True,
             capture_output=not verbose,
@@ -121,7 +126,7 @@ def _run(
         joined = " ".join(command)
         message = strings.ERROR_UV_COMMAND_FAILED.format(returncode=exc.returncode, cmd=joined)
         if not verbose:
-            captured = _format_captured(exc.stderr, exc.stdout)
+            captured = format_captured(exc.stderr, exc.stdout)
             if captured:
                 message = f"{message}\n\n{captured}"
         raise UvError(message) from exc
@@ -133,7 +138,7 @@ def _run_streamed(
     cwd: Path | None = None,
     on_line: Callable[[str], None] | None = None,
 ) -> None:
-    env = _isolated_project_env()
+    env = isolated_project_env()
     # NO_COLOR so output is plain text the caller can recolor uniformly.
     env["NO_COLOR"] = "1"
     try:
@@ -160,7 +165,7 @@ def _run_streamed(
         raise UvError(strings.ERROR_UV_COMMAND_FAILED.format(returncode=returncode, cmd=joined))
 
 
-def _format_captured(stderr: bytes | None, stdout: bytes | None) -> str:
+def format_captured(stderr: bytes | None, stdout: bytes | None) -> str:
     parts: list[str] = []
     for stream in (stderr, stdout):
         if not stream:
@@ -184,7 +189,7 @@ def _common_uv_paths() -> tuple[Path, ...]:
     )
 
 
-def _isolated_project_env() -> dict[str, str]:
+def isolated_project_env() -> dict[str, str]:
     env = os.environ.copy()
     for name in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH"):
         env.pop(name, None)

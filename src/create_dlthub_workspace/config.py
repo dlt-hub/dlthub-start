@@ -15,25 +15,21 @@ except PackageNotFoundError:
 POSTHOG_HOST = "https://eu.i.posthog.com"
 
 GITHUB_ORG = "dlt-hub"
+HARNESS_REPO_NAME = "dlthub-ai-harness"
 
 # dltHub brand palette; rich styles across the CLI reference these.
 COLOR_CYAN = "#59C1D5"
 COLOR_LIME = "#C6D300"
 COLOR_AMBER = "#E0A500"
 
-AGENTS = ("claude", "codex", "cursor")
+# The coding agents of the one-shot toolkit, offered by the agent picker when dlt cannot pick one.
+AGENTS = ("claude", "codex", "cursor", "cortex")
 
+# The CLI of each agent that dlthub-start can launch; each takes the first prompt as its last argument.
 AGENT_LAUNCH_COMMANDS = {
     "claude": ("claude",),
     "codex": ("codex",),
-}
-
-# Per-agent skills directory, relative to the workspace root (validated against the
-# generated scaffold in test_config). Used to show where the entry skill lives.
-AGENT_SKILLS_DIR = {
-    "claude": ".claude/skills",
-    "codex": ".agents/skills",
-    "cursor": ".cursor/skills",
+    "cortex": ("cortex",),
 }
 
 # Name of the platform workspace the first pipeline run binds the project to.
@@ -41,26 +37,33 @@ AGENT_SKILLS_DIR = {
 # Adjust here to rename it everywhere (CLI command + user-facing messages).
 PLAYGROUND_WORKSPACE = "playground"
 
-TOOLKITS = ("one-shot",)
+# Toolkit of the AI harness with the skill that deploys and runs the sample pipeline.
+ONE_SHOT_TOOLKIT = "one-shot"
 
-# Workflow entry skill of the one-shot toolkit. The non-TTY handoff points the calling
-# agent at it; test_config asserts it exists in the generated scaffold so it can't drift.
-ONE_SHOT_ENTRY_SKILL = "deploy-run-sample-pipeline"
-
-# The dltHub AI workbench repo that `make generate-ai` / `make update-ai` pull from.
-WORKBENCH_REPO_NAME = "dlthub-ai-workbench"
-WORKBENCH_REPO = f"https://github.com/{GITHUB_ORG}/{WORKBENCH_REPO_NAME}.git"
-
-# Pinned commit of dlt-hub/dlthub-ai-workbench that `make generate-ai` fetches.
-# Setting a SHA keeps generation reproducible across machines and over time:
-# CI's `check-ai` step compares the committed scaffold against whatever this
-# ref produces, so any drift becomes a deliberate two-line PR (bump SHA +
-# commit regenerated scaffold).
-#
-# To bump: pick a new SHA (the workbench repo has no tags today), update the
-# constant below, run `make generate-ai`, commit the resulting scaffold diff
-# alongside this change.
-WORKBENCH_REF: str | None = "c3f4f7803498bb3ab65502ed77bf8959fe5e5d1e"
+# What the vendored sample code needs on top of the workspace that `dlthub init` creates.
+# marimo is pinned to the `marimo_version` of the notebook's session snapshot: the deployed
+# notebook replays its pre-built outputs only on that version.
+SAMPLE_DEPENDENCIES = (
+    "deltalake>=0.25.1",
+    "marimo==0.25.1",
+    "anywidget>=0.11.0",
+    "pandas",
+    "numpy",
+)
+# Added only when `dlthub init` left them out, so its pins stay: it leaves out dlthub-client for Cortex Code,
+# while the sample needs it with every agent (the `dlthub` commands of the platform and `dlthub_sdk`).
+SAMPLE_MISSING_DEPENDENCIES = ("dlthub-client>=0.33.1",)
+# deltalake 1.6.1 and loro 1.19.0 ship no Windows wheel.
+SAMPLE_UV_CONSTRAINTS = ("deltalake<1.6.1", "loro<1.19.0")
+# Retries for the rate limits of the sample REST API.
+SAMPLE_RUNTIME_CONFIG: dict[str, int | float] = {
+    "request_max_attempts": 10,
+    "request_backoff_factor": 1.5,
+    "request_timeout": 120,
+    "request_max_retry_delay": 60,
+}
+# `dlthub init` ignores `__marimo__/`, which would leave the snapshot out of the deployment.
+SAMPLE_GITIGNORE_ADDITIONS = ("!notebooks/onboarding_success/__marimo__/",)
 
 
 @dataclass(frozen=True)

@@ -1,193 +1,125 @@
-"""End-to-end tests: invoke the actual CLI, inspect the resulting workspace.
+"""Run the real CLI: `dlthub init` of the installed dlt, the AI harness and `uv sync`. Needs uv and network."""
 
-These tests run real file I/O and (in one case) a real `uv sync`. They're
-slow compared to the unit suite. Run via `make test-integration`.
-
-Tests that assert on AI workbench files (`.claude/`, `.cursor/`, `.codex/`,
-`AGENTS.md`, etc.) skip gracefully when the scaffolds haven't been populated
-yet via `make generate-ai`. Run that first to activate them.
-"""
-
-from __future__ import annotations
-
+import shutil
 import subprocess
 import sys
-import tempfile
-import unittest
+import tomllib
 from pathlib import Path
 
+import pytest
+
 from create_dlthub_workspace.cli import main
+from create_dlthub_workspace.dlthub import WORKSPACE_MARKER, read_installed_entry_skill
+from create_dlthub_workspace.uv import isolated_project_env
 
-from .helpers import EXPECTED_AGENT_ROOT_ENTRIES, scaffold_has_ai_files, silenced
+from .conftest import HARNESS_LOCATION
+
+SNAPSHOT = Path("notebooks/onboarding_success/__marimo__/session/onboarding_success.py.json")
 
 
-class WorkspaceCreationFastTests(unittest.TestCase):
-    """E2E paths that use --scaffold-only: no real `uv sync`, runs in ~1s.
+@pytest.mark.parametrize(
+    "agent",
+    [
+        "claude",
+        "codex",
+        "cursor",
+        pytest.param(
+            "cortex",
+            marks=pytest.mark.skipif(
+                not HARNESS_LOCATION,
+                reason="the released harness has no one-shot toolkit for cortex: set DLTHUB_START_HARNESS_LOCATION",
+            ),
+        ),
+    ],
+)
+def test_creates_the_workspace_for_each_agent(uv: str, tmp_path: Path, harness_args: list[str], agent: str) -> None:
+    project_dir = tmp_path / "ws"
 
-    Validates the orchestration layer (argparse → run → copy_scaffold) end-to-end
-    without paying the sync cost.
-    """
+    assert main([str(project_dir), "--agent", agent, "--scaffold-only", "--no-telemetry", *harness_args]) == 0
 
-    def test_scaffold_only_creates_workspace_without_venv(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "test_ws"
-            with silenced():
-                exit_code = main([str(ws), "--setup-only", "--scaffold-only"])
+    assert (project_dir / WORKSPACE_MARKER).is_file()
+    assert (project_dir / "pipeline.py").is_file()
+    assert not (project_dir / ".venv").exists()
+    entry_skill = read_installed_entry_skill(project_dir)
+    assert entry_skill.agent == agent
+    assert (project_dir / entry_skill.path / "SKILL.md").is_file()
+    pyproject = tomllib.loads((project_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["name"] == "ws"
+    dependencies = pyproject["project"]["dependencies"]
+    assert "marimo==0.25.1" in dependencies
+    # the platform commands and the SDK of the sample, also where `dlthub init` leaves the client out
+    assert any(dependency.startswith("dlthub-client") for dependency in dependencies)
 
-            self.assertEqual(exit_code, 0)
-            self.assertTrue(ws.is_dir())
-            self.assertTrue((ws / "pyproject.toml").exists())
-            self.assertTrue((ws / "pipeline.py").exists())
-            self.assertFalse(
-                (ws / ".venv").exists(),
-                "--scaffold-only should prevent .venv creation",
-            )
 
-    @unittest.skipUnless(
-        scaffold_has_ai_files(),
-        "AI workbench files not committed yet — run `make generate-ai` first.",
+@pytest.mark.usefixtures("no_agent_session")
+def test_setup_only_syncs_a_workspace_that_deploys_the_notebook_snapshot(uv: str, tmp_path: Path) -> None:
+    project_dir = tmp_path / "ws"
+
+    # dlt finds no agent here, so --setup-only sets up the recommended one
+    assert main([str(project_dir), "--setup-only", "--no-telemetry"]) == 0
+
+    assert read_installed_entry_skill(project_dir).agent == "claude"
+    assert (project_dir / ".venv").is_dir()
+    assert (project_dir / "uv.lock").is_file()
+    marimo = subprocess.run(
+        [uv, "run", "--no-sync", "python", "-c", "import marimo; print(marimo.__version__)"],
+        cwd=project_dir,
+        env=isolated_project_env(),
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    def test_single_agent_selection_filters_other_agents(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "test_ws"
-            with silenced():
-                exit_code = main(
-                    [str(ws), "--setup-only", "--scaffold-only", "--agent", "claude"],
-                )
+    assert marimo.stdout.strip() == "0.25.1"
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")
+    subprocess.run([git, "init", "-q"], cwd=project_dir, check=True)
+    # deploy selects files with the .gitignore rules, which `dlthub init` writes with `__marimo__/`
+    ignored = subprocess.run([git, "check-ignore", "-q", SNAPSHOT.as_posix()], cwd=project_dir, check=False)
+    assert ignored.returncode == 1
 
-            self.assertEqual(exit_code, 0)
-            for entry in EXPECTED_AGENT_ROOT_ENTRIES["claude"]:
-                self.assertTrue(
-                    (ws / entry).exists(),
-                    f"Selected-agent entry {entry!r} should be present",
-                )
-            for entry in EXPECTED_AGENT_ROOT_ENTRIES["cursor"]:
-                self.assertFalse(
-                    (ws / entry).exists(),
-                    f"Unselected-agent entry {entry!r} should be filtered out",
-                )
-            for entry in EXPECTED_AGENT_ROOT_ENTRIES["codex"]:
-                self.assertFalse(
-                    (ws / entry).exists(),
-                    f"Unselected-agent entry {entry!r} should be filtered out",
-                )
 
-    @unittest.skipUnless(
-        scaffold_has_ai_files(),
-        "AI workbench files not committed yet — run `make generate-ai` first.",
+@pytest.mark.usefixtures("no_agent_session")
+def test_without_an_agent_and_a_terminal_it_writes_nothing(uv: str, tmp_path: Path, capsys) -> None:
+    project_dir = tmp_path / "ws"
+
+    assert main([str(project_dir), "--scaffold-only", "--no-telemetry"]) == 1
+
+    assert "Could not detect AI coding agent" in capsys.readouterr().out
+    assert list(project_dir.iterdir()) == []
+
+
+def test_second_run_at_the_same_path_relocates_to_a_sibling(uv: str, tmp_path: Path) -> None:
+    project_dir = tmp_path / "ws"
+    args = ["--agent", "claude", "--scaffold-only", "--no-telemetry"]
+
+    assert main([str(project_dir), *args]) == 0
+    assert main([str(project_dir), *args]) == 0
+
+    assert (project_dir / WORKSPACE_MARKER).is_file()
+    assert (project_dir.with_name("ws-1") / WORKSPACE_MARKER).is_file()
+
+
+def test_installed_entry_point_relocates_an_occupied_target(uv: str, tmp_path: Path) -> None:
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / "README.md").write_text("not empty\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "create_dlthub_workspace",
+            str(occupied),
+            "--agent",
+            "claude",
+            "--scaffold-only",
+            "--no-telemetry",
+        ],
+        capture_output=True,
+        check=False,
     )
-    def test_setup_only_brings_in_only_the_recommended_agent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "test_ws"
-            with silenced():
-                exit_code = main([str(ws), "--setup-only", "--scaffold-only"])
 
-            self.assertEqual(exit_code, 0)
-            # --setup-only uses the recommended agent (claude) and only that agent.
-            for entry in EXPECTED_AGENT_ROOT_ENTRIES["claude"]:
-                self.assertTrue((ws / entry).exists(), f"recommended agent's {entry!r} should be present")
-            for entry in (*EXPECTED_AGENT_ROOT_ENTRIES["cursor"], *EXPECTED_AGENT_ROOT_ENTRIES["codex"]):
-                self.assertFalse((ws / entry).exists(), f"non-selected agent's {entry!r} should be absent")
-
-
-class WorkspaceCreationSlowTests(unittest.TestCase):
-    """E2E paths that run a real `uv sync` (~30-60s, network needed)."""
-
-    def test_setup_only_runs_uv_sync_to_completion(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "test_ws"
-            with silenced():
-                exit_code = main([str(ws), "--setup-only"])
-
-            self.assertEqual(exit_code, 0)
-            self.assertTrue((ws / ".venv").is_dir(), "uv sync should have created .venv")
-            self.assertTrue((ws / "uv.lock").exists(), "uv sync should have produced a lockfile")
-
-
-class WorkspaceCollisionTests(unittest.TestCase):
-    """End-to-end: a second run at the same path auto-resolves to a free sibling."""
-
-    def test_second_run_at_same_path_relocates_to_sibling(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "collision_test"
-
-            with silenced():
-                first_exit = main([str(ws), "--setup-only", "--scaffold-only"])
-            self.assertEqual(first_exit, 0, "First run should succeed")
-            self.assertTrue(ws.is_dir())
-
-            with silenced():
-                second_exit = main([str(ws), "--setup-only", "--scaffold-only"])
-            self.assertEqual(second_exit, 0, "Second run should succeed by relocating, not fail")
-
-            sibling = ws.with_name("collision_test-1")
-            self.assertTrue(sibling.is_dir(), "Second run should land in the -1 sibling")
-            self.assertTrue((sibling / "pyproject.toml").exists())
-            # The original workspace is left untouched.
-            self.assertTrue((ws / "pyproject.toml").exists())
-
-
-class InstalledEntryPointTests(unittest.TestCase):
-    """Spawns the actual CLI binary via subprocess to validate the installed
-    entry point (`dlthub-start` on PATH). Uses --scaffold-only to stay fast —
-    the sync itself is covered by WorkspaceCreationSlowTests.
-    """
-
-    def test_subprocess_invocation_succeeds(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "test_ws"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "create_dlthub_workspace",
-                    str(ws),
-                    "--setup-only",
-                    "--scaffold-only",
-                ],
-                capture_output=True,
-                check=False,
-            )
-
-            self.assertEqual(
-                result.returncode,
-                0,
-                f"CLI subprocess failed: stderr={result.stderr.decode()!r}",
-            )
-            self.assertTrue(ws.is_dir())
-            self.assertTrue((ws / "pyproject.toml").exists())
-
-    def test_subprocess_relocates_occupied_target(self) -> None:
-        # Via `python -m`: an occupied target exits 0, relocates to a sibling, leaves originals.
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ws = Path(tmpdir) / "occupied"
-            ws.mkdir()
-            (ws / "README.md").write_text("not empty\n", encoding="utf-8")
-
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "create_dlthub_workspace",
-                    str(ws),
-                    "--setup-only",
-                    "--scaffold-only",
-                ],
-                capture_output=True,
-                check=False,
-            )
-
-            self.assertEqual(
-                result.returncode,
-                0,
-                f"Expected exit 0 (relocated) for non-empty target; stderr={result.stderr.decode()!r}",
-            )
-            sibling = ws.with_name("occupied-1")
-            self.assertTrue(sibling.is_dir(), "Should have scaffolded into the -1 sibling")
-            self.assertTrue((sibling / "pyproject.toml").exists())
-            # Original target left as the user had it.
-            self.assertEqual((ws / "README.md").read_text(encoding="utf-8"), "not empty\n")
-
-
-if __name__ == "__main__":
-    unittest.main()
+    assert result.returncode == 0, result.stdout.decode(errors="replace")
+    assert (occupied.with_name("occupied-1") / "pyproject.toml").is_file()
+    assert (occupied / "README.md").read_text(encoding="utf-8") == "not empty\n"
