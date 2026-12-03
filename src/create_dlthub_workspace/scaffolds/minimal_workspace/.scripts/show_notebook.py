@@ -1,34 +1,32 @@
 """Open a deployed notebook's read-only "show" page in the dltHub web app.
 
-Builds and opens:
-    {web_ui_base}/w/{workspace_id}/notebooks/{job_ref}/show?hide_header=true
+Opens `{workspace page}/notebooks/{job_ref}/show?hide_header=true` of the workspace this
+local workspace is connected to. Pass the job ref as the only argument.
 
-The workspace id and web-app base come from the active workspace context —
-`dlt_runtime.urls` mirrors the web app's routes — so the URL tracks whatever
-stack this workspace is connected to. Pass the job ref as the only argument.
-
-Usage (run from the workspace root so the workspace context resolves):
+Usage (run from the workspace root so the workspace settings resolve):
     uv run .scripts/show_notebook.py jobs.onboarding_success
 """
 
 import sys
 import webbrowser
+from typing import Any
+from urllib.parse import quote
 
-if len(sys.argv) < 2:
-    sys.exit("usage: uv run .scripts/show_notebook.py <job-ref>   e.g. jobs.onboarding_success")
-ref = sys.argv[1]
 
-from dlt._workspace._workspace_context import active
-from dlt._workspace.exceptions import WorkspaceRunContextNotAvailable
-from dlt_runtime.urls import workspace_url
+def notebook_url(workspace: Any, ref: str) -> str:
+    # unlike the job page of `Job.job_url`, the notebook page can hide its header
+    return f"{workspace.dashboard_url}/notebooks/{quote(ref, safe='')}/show?hide_header=true"
 
-try:
-    ws = active().runtime_config.workspace_id
-except WorkspaceRunContextNotAvailable:
-    sys.exit("No workspace found here — run from the workspace root.")
-if not ws:
-    sys.exit("No workspace_id in .dlt/config.toml — connect the workspace first.")
 
-url = f"{workspace_url(ws)}/notebooks/{ref}/show?hide_header=true"
-print(f"Opening {url}")
-webbrowser.open(url)
+def main(argv: list[str]) -> None:
+    if not argv:
+        sys.exit("usage: uv run .scripts/show_notebook.py <job-ref>   e.g. jobs.onboarding_success")
+    from _workspace import connect_workspace
+
+    url = notebook_url(connect_workspace(), argv[0])
+    print(f"Opening {url}")
+    webbrowser.open(url)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
