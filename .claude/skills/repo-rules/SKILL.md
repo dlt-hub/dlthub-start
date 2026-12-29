@@ -46,6 +46,10 @@ recorded in its session snapshot. When you re-export the snapshot, move the
 `marimo==` pin of `SAMPLE_SHOP` with it; `tests/test_notebook.py` checks
 that they match.
 
-## 4. Releasing
+## 4. Commits and pull requests
+
+See `.claude/rules/git-github.md`. Commit messages are one line, without a body.
+
+## 5. Releasing
 
 See `.claude/rules/releasing.md`. There is no changelog file.

@@ -45,8 +45,8 @@ them lives in `samples.py`.
   `tests/test_notebook.py` checks they match.
 - `.scripts/` run inside the workspace with `uv run`. Keep them on the `dlthub_sdk` and the `dlthub` CLI; the one-shot
   skill of the AI harness calls them by name.
-- The code of `snowflake_workspace` comes from the example workspace of the dltHub on Snowflake starter, a private
-  repository. Change it there first, then copy it.
+- The code of `snowflake_workspace` comes from the example workspace of the dltHub on Snowflake starter. Change it
+  there first, then copy it.
 - `dlthub-snowflake` supports only the dlt minor versions that it was tested with. When a new dlt minor comes out,
   `--snowflake` fails in `uv sync` until a `dlthub-snowflake` for it is released.
 
@@ -155,6 +155,11 @@ into `uv build`, and `make publish` refuses to run without it.
 
 See Releasing in [README.md](README.md). There is no changelog file: write pull request titles as Conventional
 Commits, they are the lines of the release notes.
+
+## Commits
+
+Commit messages are one line, as Conventional Commits, without a body or footers. When you squash-merge a pull request,
+delete the commit messages that GitHub fills in, so only the title stays. See `.claude/rules/git-github.md`.
 
 ## Code style
 
