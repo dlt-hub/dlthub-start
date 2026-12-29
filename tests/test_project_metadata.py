@@ -135,23 +135,21 @@ def test_apply_sample_settings_moves_the_job_dependencies_with_their_pins(worksp
     "dlt_requirements, expected_dlt, expected_dlthub",
     [
         # the `hub` extra goes with its dlthub-client, and the dlthub that it installs stays
-        pytest.param(
-            ["dlt[hub]==1.33.0", "dlthub-client==0.33.1"], "dlt[snowflake]==1.33.0", HUB_DLTHUB, id="hub-extra"
-        ),
+        pytest.param(["dlt[hub]==1.33.0", "dlthub-client==0.33.1"], "dlt==1.33.0", HUB_DLTHUB, id="hub-extra"),
         pytest.param(
             ["dlt[hub]==1.34.0", "dlthub==0.34.0", "dlthub-client==0.33.2"],
-            "dlt[snowflake]==1.34.0",
+            "dlt==1.34.0",
             "dlthub==0.34.0",
             id="pinned-dlthub",
         ),
-        pytest.param(["dlt==1.34.0", "dlthub==0.34.0"], "dlt[snowflake]==1.34.0", "dlthub==0.34.0", id="cortex"),
+        pytest.param(["dlt==1.34.0", "dlthub==0.34.0"], "dlt==1.34.0", "dlthub==0.34.0", id="cortex"),
     ],
 )
 def test_snowflake_settings_replace_the_platform_dependencies(
     workspace: Path, dlt_requirements: list[str], expected_dlt: str, expected_dlthub: str
 ) -> None:
     pyproject_path = workspace / "pyproject.toml"
-    lines = "\n".join(f'    "{spec}",' for spec in dlt_requirements)
+    lines = "\n".join(f'    "{spec}",' for spec in [*dlt_requirements, "fastmcp>=3.1.0"])
     pyproject_path.write_text(INIT_PYPROJECT.replace('    "dlt[hub]==1.33.0",', lines), encoding="utf-8")
 
     apply_sample_settings(workspace, SNOWFLAKE_JAFFLE_SHOP)
@@ -159,12 +157,12 @@ def test_snowflake_settings_replace_the_platform_dependencies(
     pyproject = _toml(pyproject_path)
     # dlthub-client, s3fs, marimo and ibis-framework left the main dependencies
     assert sorted(pyproject["project"]["dependencies"]) == sorted(
-        [expected_dlt, expected_dlthub, "dlthub-snowflake>=0.0.6a1", "duckdb>=0.9,<2", "pyarrow>=16.0.0"]
+        [expected_dlt, expected_dlthub, "dlthub-snowflake", "duckdb>=0.9,<2", "pyarrow>=16.0.0"]
     )
     assert pyproject["project"]["requires-python"] == ">=3.12, <3.15"
-    groups = pyproject["dependency-groups"]
-    assert groups["dev"] == ["fastmcp>=3.1.0"]
-    assert sorted(groups["interactive"]) == sorted(SNOWFLAKE_JAFFLE_SHOP.dependency_groups["interactive"])
+    # only what `dlthub init` wrote moves to the groups, with its pins
+    assert pyproject["dependency-groups"]["dev"] == ["fastmcp>=3.1.0"]
+    assert sorted(pyproject["dependency-groups"]["interactive"]) == ["ibis-framework>=12.0.0", "marimo>=0.14.5"]
     # the settings of the other sample stay out
     assert "tool" not in pyproject
     assert (workspace / ".dlt" / "config.toml").read_text(encoding="utf-8") == INIT_CONFIG

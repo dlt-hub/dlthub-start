@@ -28,8 +28,8 @@ class Sample:
     created_tree: tuple[str, ...]
     min_python: str | None = None
     """Python that the workspace must support, also when `dlthub init` asks for a newer one."""
-    dlt_extras: tuple[str, ...] | None = None
-    """Extras of the `dlt` dependency, in place of those that `dlthub init` writes."""
+    keeps_hub_extra: bool = True
+    """Whether `dlt` keeps its `hub` extra, which installs dlthub-client."""
     dependencies: tuple[str, ...] = ()
     """Replace the requirements that `dlthub init` writes for the same packages."""
     missing_dependencies: tuple[str, ...] = ()
@@ -37,7 +37,9 @@ class Sample:
     removed_dependencies: tuple[str, ...] = ()
     """Names of the packages to remove from what `dlthub init` writes."""
     dependency_groups: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
-    """Packages by dependency group. They leave the main dependencies, and the pins of `dlthub init` stay."""
+    """Requirements by dependency group. They leave the main dependencies, and the pins of `dlthub init` stay."""
+    moved_dependencies: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    """Names of the packages to move to a dependency group, when `dlthub init` writes them."""
     uv_constraints: tuple[str, ...] = ()
     runtime_config: Mapping[str, int | float] = field(default_factory=dict)
     serve_cached_notebooks: bool = False
@@ -108,19 +110,15 @@ SNOWFLAKE_JAFFLE_SHOP = Sample(
     ),
     # the jobs run in an image with Python 3.12
     min_python="3.12",
-    # the `hub` extra installs dlthub-client, which the jobs on Snowflake do not use
-    dlt_extras=("snowflake",),
-    dependencies=("dlthub-snowflake>=0.0.6a1",),
+    # dlthub-snowflake replaces dlthub-client. Each of its releases limits the dlt versions that it works
+    # with, so uv picks the one for the dlt that `dlthub init` pins.
+    keeps_hub_extra=False,
+    missing_dependencies=("dlthub-snowflake",),
     removed_dependencies=("dlthub-client", "s3fs"),
     # `uv sync` installs `dev`, with what the MCP server of the coding agent needs, and skips `interactive`
-    dependency_groups={
-        "dev": ("fastmcp>=3.1.0",),
-        "interactive": (
-            "ibis-framework>=12.0.0",
-            "marimo>=0.14.5",
-            "mowidgets>=0.2.1",
-            "pydbml>=1.2.0",
-        ),
+    moved_dependencies={
+        "dev": ("fastmcp",),
+        "interactive": ("ibis-framework", "marimo", "mowidgets", "pydbml"),
     },
 )
 """Runs in the Snowflake account of the user. Created with `--snowflake`."""

@@ -40,5 +40,6 @@ on Snowflake run with `prod`.
 
 ## Notebooks
 
-The packages for notebooks and dashboards (`marimo`, `ibis-framework`) are in the `interactive` dependency group, which
-`uv sync` leaves out. To install them, run `uv sync --group interactive`.
+The packages for notebooks and dashboards are in the `interactive` dependency group, which `uv sync` leaves out. To
+install them, run `uv sync --group interactive`. A workspace for Cortex Code comes without `marimo`: add it with
+`uv add --group interactive marimo`.

@@ -39,8 +39,8 @@ def apply_sample_settings(project_dir: Path, sample: Sample) -> None:
     if sample.min_python is not None:
         _lower_requires_python(project, sample.min_python)
     dependencies = _get_array(project, "dependencies")
-    if sample.dlt_extras is not None:
-        _set_dlt_extras(dependencies, sample.dlt_extras)
+    if not sample.keeps_hub_extra:
+        _remove_hub_extra(dependencies)
     _remove_requirements(dependencies, sample.removed_dependencies)
     _merge_requirements(dependencies, sample.dependencies)
     _add_missing_requirements(dependencies, sample.missing_dependencies)
@@ -48,6 +48,8 @@ def apply_sample_settings(project_dir: Path, sample: Sample) -> None:
         group = _get_array(_get_table(pyproject, "dependency-groups"), name)
         _move_requirements(dependencies, group, specs)
         _add_missing_requirements(group, specs)
+    for name, packages in sample.moved_dependencies.items():
+        _move_requirements(dependencies, _get_array(_get_table(pyproject, "dependency-groups"), name), packages)
     if sample.uv_constraints:
         uv = _get_table(_get_table(pyproject, "tool", super_table=True), "uv")
         _merge_requirements(_get_array(uv, "constraint-dependencies"), sample.uv_constraints)
@@ -106,16 +108,15 @@ def _lower_requires_python(project: Table, min_python: str) -> None:
         project["requires-python"] = ", ".join([f">={min_python}", *others])
 
 
-def _set_dlt_extras(requirements: Array, extras: Iterable[str]) -> None:
-    """Replaces the extras of `dlt`, and keeps the `dlthub` package that its `hub` extra installs."""
+def _remove_hub_extra(requirements: Array) -> None:
+    """Removes the `hub` extra of `dlt`, and keeps the `dlthub` package that it installs."""
     for index, item in enumerate(requirements):
         if _requirement_name(item) != "dlt":
             continue
         requirement = Requirement(str(item))
-        had_hub = "hub" in requirement.extras
-        requirement.extras = set(extras)
-        requirements[index] = str(requirement)
-        if had_hub and "hub" not in requirement.extras:
+        if "hub" in requirement.extras:
+            requirement.extras.remove("hub")
+            requirements[index] = str(requirement)
             _add_missing_requirements(requirements, _get_extra_requirements("dlt", "hub", only="dlthub"))
         return
 
