@@ -19,7 +19,7 @@ paths:
 - Use `monkeypatch` for env variables and module attributes, `tmp_path` for files
 
 ## Unit and integration tests
-- `tests/` are unit tests. They never start `dlthub` or `uv` and never reach the network: mock `run_step`, `run_uv_sync`, `run_uv_command` and the executable lookups where the calling module imports them (see the `flow` fixture in `tests/test_cli.py`)
+- `tests/` are unit tests. They never start `dlthub` or `uv` and never reach the network: mock `run_step`, `run_uv_sync`, `run_workspace_dlthub` and the executable lookups where the calling module imports them (see the `flow` fixture in `tests/test_cli.py`)
 - The workspace scripts in the bundled sample (`.scripts/`) are tested against the real `dlthub_sdk` types with fake workspace objects, never a real dltHub runtime
 - `tests_integration/` run the real CLI: `dlthub init`, the AI harness and `uv sync`. They need uv and network access. `tests_integration/conftest.py` gives every test a scratch home directory, so dlt and the harness never write to the user's `~/.dlt` and no coding agent is detected from the user's machine
 - Tests write only to `tmp_path`, never to the repo, the bundled sample or the user's `~/.dlt`

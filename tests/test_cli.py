@@ -456,6 +456,24 @@ def test_launch_agent_runs_the_cli_seeded_with_the_prompt(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize(
+    "launcher, prompt",
+    [
+        pytest.param("claude.exe", "ask:\n\n- Yes\n- No", id="exe"),
+        pytest.param("claude.CMD", "ask: - Yes - No", id="cmd-launcher"),
+    ],
+)
+def test_launch_agent_keeps_the_whole_prompt_for_a_cmd_launcher(
+    monkeypatch: pytest.MonkeyPatch, launcher: str, prompt: str
+) -> None:
+    run_cmd = MagicMock()
+    monkeypatch.setattr(cli.shutil, "which", lambda _: launcher)
+    monkeypatch.setattr(cli.subprocess, "run", run_cmd)
+
+    assert _launch_agent(Path("/tmp/ws"), "claude", prompt="ask:\n\n- Yes\n- No")
+    assert run_cmd.call_args.args[0] == [launcher, prompt]
+
+
+@pytest.mark.parametrize(
     "agent, which, run_error",
     [
         pytest.param("claude", None, None, id="cli-not-on-path"),

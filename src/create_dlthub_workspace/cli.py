@@ -388,6 +388,9 @@ def _launch_agent(project_dir: Path, agent: str, *, prompt: str) -> bool:
     executable = shutil.which(base[0])
     if executable is None:
         return False
+    if Path(executable).suffix.lower() in (".cmd", ".bat"):
+        # cmd.exe drops everything after the first line break of an argument
+        prompt = " ".join(prompt.split())
     console.print(strings.MSG_LAUNCHING_AGENT.format(agent=agent, project_dir=project_dir))
     try:
         subprocess.run([executable, *base[1:], prompt], cwd=project_dir, check=False)
