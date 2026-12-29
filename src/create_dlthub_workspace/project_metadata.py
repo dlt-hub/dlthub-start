@@ -17,6 +17,8 @@ from . import strings
 from .config import (
     SAMPLE_DEPENDENCIES,
     SAMPLE_GITIGNORE_ADDITIONS,
+    SAMPLE_JOB_DEPENDENCIES,
+    SAMPLE_JOB_GROUP,
     SAMPLE_MISSING_DEPENDENCIES,
     SAMPLE_RUNTIME_CONFIG,
     SAMPLE_UV_CONSTRAINTS,
@@ -42,6 +44,9 @@ def apply_sample_settings(project_dir: Path) -> None:
     dependencies = _get_array(project, "dependencies")
     _merge_requirements(dependencies, SAMPLE_DEPENDENCIES)
     _add_missing_requirements(dependencies, SAMPLE_MISSING_DEPENDENCIES)
+    job_group = _get_array(_get_table(pyproject, "dependency-groups"), SAMPLE_JOB_GROUP)
+    _move_requirements(dependencies, job_group, SAMPLE_JOB_DEPENDENCIES)
+    _add_missing_requirements(job_group, SAMPLE_JOB_DEPENDENCIES)
     tool = _get_table(pyproject, "tool", super_table=True)
     _merge_requirements(_get_array(_get_table(tool, "uv"), "constraint-dependencies"), SAMPLE_UV_CONSTRAINTS)
     # replays the pre-built outputs of the notebook while its session snapshot is current
@@ -101,6 +106,15 @@ def _merge_requirements(requirements: Array, specs: Iterable[str]) -> None:
         for index in reversed(same[1:]):
             del requirements[index]
         requirements[same[0]] = spec
+
+
+def _move_requirements(source: Array, target: Array, specs: Iterable[str]) -> None:
+    """Moves the requirements of the packages in `specs` as they are, so the pins of `dlthub init` stay."""
+    names = {_requirement_name(spec) for spec in specs}
+    for index in reversed(range(len(source))):
+        if _requirement_name(source[index]) in names:
+            target.append(str(source[index]))
+            del source[index]
 
 
 def _add_missing_requirements(requirements: Array, specs: Iterable[str]) -> None:

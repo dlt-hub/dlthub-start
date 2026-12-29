@@ -8,13 +8,13 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from rich.console import Console, Group
 from rich.padding import Padding
 from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn, TextColumn
-from rich.table import Table
+from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Column, Table
 from rich.text import Text
 
 from . import strings
@@ -102,20 +102,29 @@ def print_verbatim(text: str) -> None:
 
 
 @contextmanager
-def substep(running: str, done: str, *, verbose: bool = False) -> Iterator[None]:
-    """Spinner while a quick subprocess step runs, swapped for a ✓ line when it finishes."""
+def substep(running: str, done: str, *, verbose: bool = False) -> Iterator[Callable[[str], None]]:
+    """Spinner while a subprocess step runs, swapped for a ✓ line when it finishes. Yields a function
+    that sets the status shown next to the spinner."""
     if verbose:
         console.print(f"[dim]{running}…[/dim]")
-        yield
+        yield lambda status: None
     else:
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
+            TimeElapsedColumn(),
+            TextColumn(
+                "{task.fields[status]}",
+                style="dim",
+                markup=False,
+                table_column=Column(no_wrap=True, overflow="ellipsis", ratio=1),
+            ),
             transient=True,
             console=console,
+            expand=True,
         ) as progress:
-            progress.add_task(running, total=None)
-            yield
+            task = progress.add_task(running, total=None, status="")
+            yield lambda status: progress.update(task, status=status)
     substep_done(done)
 
 

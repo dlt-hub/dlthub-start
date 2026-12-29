@@ -59,13 +59,13 @@ _MOCKED = (
     "choose_agent",
     "stdin_is_interactive",
     "execute_uv_install",
-    "find_dlthub",
+    "get_dlthub_command",
     "copy_sample_code",
     "apply_sample_settings",
     "apply_runtime_base_urls",
     "apply_dlthub_client_source",
     "run_uv_sync",
-    "run_uv_command",
+    "run_workspace_dlthub",
     "read_installed_agent",
     "read_installed_entry_skill",
     "copy_to_clipboard",
@@ -86,7 +86,7 @@ def flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Flow:
         monkeypatch.setattr(cli, name, mock)
     result = Flow(project_dir=project_dir, mocks=mocks)
 
-    def fake_run_step(dlthub: str, step: DlthubStep, cwd: Path, env: dict[str, str], *, verbose: bool = False):
+    def fake_run_step(dlthub: list[str], step: DlthubStep, cwd: Path, env: dict[str, str], *, verbose: bool = False):
         result.steps.append(step)
         if step.name != "init":
             return 0, ""
@@ -103,7 +103,7 @@ def flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Flow:
     mocks["choose_agent"].return_value = "codex"
     mocks["stdin_is_interactive"].return_value = True
     mocks["execute_uv_install"].return_value = "/usr/local/bin/uv"
-    mocks["find_dlthub"].return_value = "/venv/bin/dlthub"
+    mocks["get_dlthub_command"].return_value = ["/venv/bin/python"]
     mocks["read_installed_agent"].return_value = "claude"
     mocks["read_installed_entry_skill"].return_value = ENTRY_SKILL
     mocks["copy_to_clipboard"].return_value = True
@@ -331,7 +331,7 @@ def test_unlaunchable_agent_skips_the_prompt_and_prints_the_handoff(flow: Flow) 
 
 
 def test_login_failure_still_hands_off_with_resolve_prompt(flow: Flow) -> None:
-    flow["run_uv_command"].side_effect = UvError(SETUP_ERROR)
+    flow["run_workspace_dlthub"].side_effect = UvError(SETUP_ERROR)
 
     run(_args())
 
@@ -343,7 +343,7 @@ def test_login_failure_still_hands_off_with_resolve_prompt(flow: Flow) -> None:
 
 def test_non_interactive_run_prints_the_handoff_prompt(flow: Flow, render) -> None:
     flow["stdin_is_interactive"].return_value = False
-    flow["run_uv_command"].side_effect = UvError(SETUP_ERROR)
+    flow["run_workspace_dlthub"].side_effect = UvError(SETUP_ERROR)
 
     _, output = render(lambda: run(_args()))
 
@@ -356,7 +356,7 @@ def test_non_interactive_run_prints_the_handoff_prompt(flow: Flow, render) -> No
 def test_setup_only_skips_login_and_handoff(flow: Flow) -> None:
     run(_args(setup_only=True))
 
-    flow["run_uv_command"].assert_not_called()
+    flow["run_workspace_dlthub"].assert_not_called()
     flow["run_uv_sync"].assert_called_once()
     assert flow["print_next_steps"].call_args.kwargs.get("agent_prompt") is None
 
@@ -412,10 +412,10 @@ def test_login_then_connects_playground(flow: Flow, interactive: bool, flags: li
 
     run(_args())
 
-    login, connect = flow["run_uv_command"].call_args_list
-    assert login.args[2] == ["run", "dlthub", *flags, "login"]
+    login, connect = flow["run_workspace_dlthub"].call_args_list
+    assert login.args[2] == [*flags, "login"]
     # the account always has a playground workspace, so it connects without --create
-    assert connect.args[2] == ["run", "dlthub", *flags, "workspace", "connect", PLAYGROUND_WORKSPACE]
+    assert connect.args[2] == [*flags, "workspace", "connect", PLAYGROUND_WORKSPACE]
     # login shows its URL or device code also to a calling agent, a failed connect goes into the hand-off
     assert login.kwargs["verbose"] is True
     assert connect.kwargs["verbose"] is interactive
@@ -453,6 +453,24 @@ def test_launch_agent_runs_the_cli_seeded_with_the_prompt(monkeypatch: pytest.Mo
 
     assert _launch_agent(Path("/tmp/ws"), agent, prompt="do the thing")
     run_cmd.assert_called_once_with([f"/usr/local/bin/{agent}", "do the thing"], cwd=Path("/tmp/ws"), check=False)
+
+
+@pytest.mark.parametrize(
+    "launcher, prompt",
+    [
+        pytest.param("claude.exe", "ask:\n\n- Yes\n- No", id="exe"),
+        pytest.param("claude.CMD", "ask: - Yes - No", id="cmd-launcher"),
+    ],
+)
+def test_launch_agent_keeps_the_whole_prompt_for_a_cmd_launcher(
+    monkeypatch: pytest.MonkeyPatch, launcher: str, prompt: str
+) -> None:
+    run_cmd = MagicMock()
+    monkeypatch.setattr(cli.shutil, "which", lambda _: launcher)
+    monkeypatch.setattr(cli.subprocess, "run", run_cmd)
+
+    assert _launch_agent(Path("/tmp/ws"), "claude", prompt="ask:\n\n- Yes\n- No")
+    assert run_cmd.call_args.args[0] == [launcher, prompt]
 
 
 @pytest.mark.parametrize(

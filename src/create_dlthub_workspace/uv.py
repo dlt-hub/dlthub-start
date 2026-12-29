@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,17 @@ from .errors import UvError
 
 UV_UNIX_INSTALLER = "https://astral.sh/uv/install.sh"
 UV_WINDOWS_INSTALLER = "https://astral.sh/uv/install.ps1"
+
+# Python arguments that run the `dlthub` command without its launcher: on Windows that is an unsigned
+# `dlthub.exe`, which Smart App Control can block.
+DLTHUB_PYTHON_ARGS = (
+    "-P",
+    "-c",
+    "import sys; from importlib.metadata import entry_points; sys.argv[0] = 'dlthub'; "
+    "sys.exit(next(iter(entry_points(group='console_scripts', name='dlthub'))).load()())",
+)
+# Windows error code of a file that Smart App Control or another App Control policy blocks.
+_APP_CONTROL_ERROR = re.compile(r"\b(?:os error|WinError) 4551\b|Application Control policy has blocked")
 
 
 def find_uv() -> str | None:
@@ -50,26 +62,30 @@ def install_uv(*, verbose: bool = False) -> None:
         _run_unix_installer(verbose=verbose)
 
 
-def run_uv_sync(uv_executable: str, project_dir: Path, *, verbose: bool = False) -> None:
-    """Run `uv sync` in the generated workspace."""
-    _run([uv_executable, "sync"], cwd=project_dir, isolated_project=True, verbose=verbose)
-
-
-def run_uv_command(
+def run_uv_sync(
     uv_executable: str,
     project_dir: Path,
-    args: list[str],
     *,
     verbose: bool = False,
-    stream: bool = False,
-    on_line: Callable[[str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> None:
-    """Run a uv command in the generated workspace."""
-    command = [uv_executable, *args]
-    if stream:
-        _run_streamed(command, cwd=project_dir, on_line=on_line)
+    """Run `uv sync` in the generated workspace. `on_status` gets what uv is doing, unless `verbose` shows its output."""
+    command = [uv_executable, "sync"]
+    if verbose or on_status is None:
+        _run(command, cwd=project_dir, isolated_project=True, verbose=verbose)
         return
-    _run(command, cwd=project_dir, isolated_project=True, verbose=verbose)
+    _run_streamed(command, cwd=project_dir, on_line=_sync_status_reporter(on_status))
+
+
+def run_workspace_dlthub(uv_executable: str, project_dir: Path, args: list[str], *, verbose: bool = False) -> None:
+    """Run a `dlthub` command with the Python of the generated workspace."""
+    _run(
+        [uv_executable, "run", "python", *DLTHUB_PYTHON_ARGS, *args],
+        cwd=project_dir,
+        isolated_project=True,
+        verbose=verbose,
+        shown_as=["uv", "run", "dlthub", *args],
+    )
 
 
 def _run_unix_installer(*, verbose: bool = False) -> None:
@@ -107,6 +123,7 @@ def _run(
     input_bytes: bytes | None = None,
     isolated_project: bool = False,
     verbose: bool = False,
+    shown_as: list[str] | None = None,
 ) -> None:
     # an attached child writes to the same terminal, after what is buffered here
     sys.stdout.flush()
@@ -123,23 +140,17 @@ def _run(
     except FileNotFoundError as exc:
         raise UvError(strings.ERROR_UV_COMMAND_NOT_FOUND.format(cmd=command[0])) from exc
     except subprocess.CalledProcessError as exc:
-        joined = " ".join(command)
-        message = strings.ERROR_UV_COMMAND_FAILED.format(returncode=exc.returncode, cmd=joined)
-        if not verbose:
-            captured = format_captured(exc.stderr, exc.stdout)
-            if captured:
-                message = f"{message}\n\n{captured}"
-        raise UvError(message) from exc
+        captured = "" if verbose else format_captured(exc.stderr, exc.stdout)
+        raise UvError(_failure_message(shown_as or command, exc.returncode, captured)) from exc
 
 
 def _run_streamed(
     command: list[str],
     *,
     cwd: Path | None = None,
-    on_line: Callable[[str], None] | None = None,
+    on_line: Callable[[str], None],
 ) -> None:
     env = isolated_project_env()
-    # NO_COLOR so output is plain text the caller can recolor uniformly.
     env["NO_COLOR"] = "1"
     try:
         process = subprocess.Popen(
@@ -148,21 +159,51 @@ def _run_streamed(
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
     except FileNotFoundError as exc:
         raise UvError(strings.ERROR_UV_COMMAND_NOT_FOUND.format(cmd=command[0])) from exc
 
     assert process.stdout is not None
+    lines: list[str] = []
     with process.stdout as pipe:
         for line in pipe:
-            if on_line is not None:
-                on_line(line.rstrip("\n"))
+            lines.append(line.rstrip("\n"))
+            on_line(lines[-1])
     returncode = process.wait()
     if returncode != 0:
-        joined = " ".join(command)
-        raise UvError(strings.ERROR_UV_COMMAND_FAILED.format(returncode=returncode, cmd=joined))
+        raise UvError(_failure_message(command, returncode, "\n".join(lines).strip()))
+
+
+def _sync_status_reporter(on_status: Callable[[str], None]) -> Callable[[str], None]:
+    downloads: dict[str, str] = {}
+
+    def on_line(line: str) -> None:
+        action, _, rest = line.strip().partition(" ")
+        if action in ("Downloading", "Downloaded"):
+            name, _, size = rest.partition(" ")
+            if action == "Downloading":
+                downloads[name] = f"{name} {size}".strip()
+            else:
+                downloads.pop(name, None)
+            on_status(f"downloading {', '.join(downloads.values())}" if downloads else "preparing packages")
+        # uv lists every installed package at the end
+        elif action not in ("", "+", "-", "~"):
+            on_status(line.strip())
+
+    return on_line
+
+
+def _failure_message(command: list[str], returncode: int, output: str) -> str:
+    message = strings.ERROR_UV_COMMAND_FAILED.format(returncode=returncode, cmd=" ".join(command))
+    return "\n\n".join(part for part in (message, output, get_app_control_hint(output)) if part)
+
+
+def get_app_control_hint(output: str) -> str | None:
+    """What to do when `output` says that Windows blocked a program."""
+    return strings.HINT_APP_CONTROL if _APP_CONTROL_ERROR.search(output) else None
 
 
 def format_captured(stderr: bytes | None, stdout: bytes | None) -> str:

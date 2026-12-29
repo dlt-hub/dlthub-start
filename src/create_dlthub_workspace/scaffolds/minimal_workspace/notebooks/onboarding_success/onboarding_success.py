@@ -8,6 +8,10 @@ app = marimo.App(
     html_head_file="styles/head.html",
 )
 
+with app.setup:
+    # the platform installs this dependency group of pyproject.toml for the notebook
+    __require__ = {"dependency_groups": ["playground"]}
+
 
 @app.cell
 def _():

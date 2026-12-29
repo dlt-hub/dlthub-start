@@ -36,7 +36,7 @@ from .display import (
 from .dlthub import (
     DlthubStep,
     build_env,
-    find_dlthub,
+    get_dlthub_command,
     get_dlt_version,
     harness_step,
     init_step,
@@ -55,7 +55,7 @@ from .project_metadata import (
 )
 from .prompts import choose_agent, confirm, stdin_is_interactive
 from .scaffold import copy_sample_code, resolve_workspace_target, validate_scaffold_name, validate_target_dir
-from .uv import execute_uv_install, find_uv, run_uv_command, run_uv_sync
+from .uv import execute_uv_install, find_uv, run_uv_sync, run_workspace_dlthub
 
 
 def _ensure_utf8_io_on_windows() -> None:
@@ -237,7 +237,7 @@ def run(args: argparse.Namespace) -> None:
         if install_uv:
             uv_executable = execute_uv_install(verbose=verbose)
 
-    dlthub = find_dlthub()
+    dlthub = get_dlthub_command()
     env = build_env(uv_executable, telemetry_off=telemetry.is_opted_out(args.no_telemetry))
     package_name = normalize_project_name(project_dir.name)
     _init_workspace(dlthub, project_dir, env, package_name, args, interactive=interactive)
@@ -247,10 +247,9 @@ def run(args: argparse.Namespace) -> None:
             strings.ERROR_AGENT_NOT_SUPPORTED.format(agent=agent, project_dir=project_dir, supported=", ".join(AGENTS))
         )
 
-    install_deps = uv_executable is not None and not args.scaffold_only
     with substep(
         strings.MSG_ADDING_SAMPLE.format(toolkit=ONE_SHOT_TOOLKIT),
-        strings.MSG_WORKSPACE_READY if install_deps else strings.MSG_SAMPLE_ADDED.format(toolkit=ONE_SHOT_TOOLKIT),
+        strings.MSG_SAMPLE_ADDED.format(toolkit=ONE_SHOT_TOOLKIT),
         verbose=verbose,
     ):
         if args.harness_location:
@@ -264,8 +263,9 @@ def run(args: argparse.Namespace) -> None:
             apply_runtime_base_urls(project_dir, api_base_url=args.api_base_url, auth_base_url=args.auth_base_url)
         if args.dlthub_client_source:
             apply_dlthub_client_source(project_dir, args.dlthub_client_source)
-        if uv_executable is not None and install_deps:
-            run_uv_sync(uv_executable, project_dir, verbose=verbose)
+    if uv_executable is not None and not args.scaffold_only:
+        with substep(strings.MSG_INSTALLING_DEPENDENCIES, strings.MSG_WORKSPACE_READY, verbose=verbose) as show_status:
+            run_uv_sync(uv_executable, project_dir, verbose=verbose, on_status=show_status)
     entry_skill = read_installed_entry_skill(project_dir)
     telemetry.add_properties(agent=agent)
     substep_detail(strings.MSG_CODING_AGENT.format(agent=agent))
@@ -336,7 +336,7 @@ def run(args: argparse.Namespace) -> None:
 
 
 def _init_workspace(
-    dlthub: str, project_dir: Path, env: dict[str, str], name: str, args: argparse.Namespace, *, interactive: bool
+    dlthub: list[str], project_dir: Path, env: dict[str, str], name: str, args: argparse.Namespace, *, interactive: bool
 ) -> None:
     """Runs `dlthub init`, letting dlt pick the coding agent unless `--agent` names it."""
     validate_target_dir(project_dir)
@@ -351,12 +351,12 @@ def _init_workspace(
         _run_init(dlthub, init_step(name, agent), project_dir, env, verbose=args.verbose)
 
 
-def _run_init(dlthub: str, step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool) -> None:
+def _run_init(dlthub: list[str], step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool) -> None:
     with substep(strings.MSG_CREATING_WORKSPACE, strings.MSG_WORKSPACE_CREATED, verbose=verbose):
         _run_dlthub(dlthub, step, project_dir, env, verbose=verbose)
 
 
-def _run_dlthub(dlthub: str, step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool) -> None:
+def _run_dlthub(dlthub: list[str], step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool) -> None:
     returncode, output = run_step(dlthub, step, project_dir, env, verbose=verbose)
     raise_on_failure(step, returncode, output, project_dir)
 
@@ -388,6 +388,9 @@ def _launch_agent(project_dir: Path, agent: str, *, prompt: str) -> bool:
     executable = shutil.which(base[0])
     if executable is None:
         return False
+    if Path(executable).suffix.lower() in (".cmd", ".bat"):
+        # cmd.exe drops everything after the first line break of an argument
+        prompt = " ".join(prompt.split())
     console.print(strings.MSG_LAUNCHING_AGENT.format(agent=agent, project_dir=project_dir))
     try:
         subprocess.run([executable, *base[1:], prompt], cwd=project_dir, check=False)
@@ -404,13 +407,10 @@ def _login_and_connect_playground(uv_executable: str, project_dir: Path, *, verb
     flags = [] if attached else ["--non-interactive"]
     with substep(strings.MSG_CONNECTING_DLTHUB, strings.MSG_CONNECTED_DLTHUB, verbose=True):
         # login prints the URL to open, or without a browser the device code that the calling agent passes on
-        run_uv_command(uv_executable, project_dir, ["run", "dlthub", *flags, "login"], verbose=True)
+        run_workspace_dlthub(uv_executable, project_dir, [*flags, "login"], verbose=True)
         # The account always has a playground workspace, so connect without --create.
-        run_uv_command(
-            uv_executable,
-            project_dir,
-            ["run", "dlthub", *flags, "workspace", "connect", PLAYGROUND_WORKSPACE],
-            verbose=attached,
+        run_workspace_dlthub(
+            uv_executable, project_dir, [*flags, "workspace", "connect", PLAYGROUND_WORKSPACE], verbose=attached
         )
 
 
