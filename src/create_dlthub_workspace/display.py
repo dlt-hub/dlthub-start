@@ -20,6 +20,7 @@ from rich.text import Text
 from . import strings
 from .config import COLOR_AMBER, COLOR_CYAN, COLOR_LIME, VERSION
 from .errors import DlthubCommandError
+from .samples import Sample
 
 _BOLD_CYAN = f"bold {COLOR_CYAN}"
 _BOLD_LIME = f"bold {COLOR_LIME}"
@@ -28,25 +29,6 @@ console = Console()
 # Separate stderr stream for out-of-band notes (e.g. the hidden testing-shortcut warning),
 # so they don't interleave with the primary stdout output.
 err_console = Console(stderr=True)
-
-NEXT_STEPS: dict[str, tuple[tuple[str, str | None], ...]] = {
-    "minimal_workspace": (
-        (strings.STEPS_LABEL_RUN_SAMPLE_SHOP, strings.CMD_DLTHUB_RUN_SAMPLE_SHOP),
-        (strings.STEPS_LABEL_VIEW_SAMPLE_SHOP_RUNS, strings.CMD_DLTHUB_JOB_RUNS_SHOW_SAMPLE_SHOP),
-        (strings.STEPS_LABEL_EDIT_PIPELINE, None),
-    ),
-}
-
-CREATED_TREE: dict[str, tuple[str, ...]] = {
-    "minimal_workspace": (
-        "pyproject.toml",
-        "pipeline.py",
-        "__deployment__.py",
-        "notebooks/",
-        ".dlt/",
-        "README.md",
-    ),
-}
 
 
 def substep_done(message: str) -> None:
@@ -337,9 +319,9 @@ def _cd_target(project_dir: Path) -> str:
     return str(relative)
 
 
-def print_created_tree(scaffold: str) -> None:
-    """List the files the scaffold dropped, printed right after creation."""
-    entries = CREATED_TREE[scaffold]
+def print_created_tree(sample: Sample) -> None:
+    """List the files of the new workspace, printed right after creation."""
+    entries = sample.created_tree
     for index, entry in enumerate(entries):
         branch = "`-- " if index == len(entries) - 1 else "|-- "
         console.print(f"[dim]{branch}{entry}[/dim]")
@@ -360,7 +342,7 @@ def _print_steps_panel(body: Text, *, title: str) -> None:
 def print_next_steps(
     project_dir: Path,
     *,
-    scaffold: str,
+    sample: Sample,
     agent_prompt: str | None = None,
     headline: str = strings.TITLE_ALL_SET,
     needs_uv_install: bool = False,
@@ -399,9 +381,9 @@ def print_next_steps(
         if needs_deps:
             finish.append((strings.STEPS_LABEL_INSTALL_DEPS, strings.CMD_UV_SYNC))
         sections.append((strings.LABEL_FINISH_SETUP, tuple(finish)))
-        sections.append((strings.LABEL_WHAT_TO_TRY, NEXT_STEPS[scaffold]))
+        sections.append((strings.LABEL_WHAT_TO_TRY, sample.next_steps))
     else:
-        sections.append((strings.LABEL_WHAT_TO_TRY, (*cd_step, *NEXT_STEPS[scaffold])))
+        sections.append((strings.LABEL_WHAT_TO_TRY, (*cd_step, *sample.next_steps)))
 
     step = 1
     for index, (header, steps) in enumerate(sections):

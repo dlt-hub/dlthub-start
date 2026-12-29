@@ -27,7 +27,7 @@ from . import config
 
 # Prompts ---------------------------------------------------------------
 PROMPT_AGENT_HEADER = (
-    "\n[bold]Claude/Codex/Cursor/Cortex-native dlt pipeline building with dltHub platform[/bold]"
+    "\n[bold]{agents}-native dlt pipeline building with {platform}[/bold]"
     "\n{lead}"
     "\n\n[bold]Which coding agent do you want to use?[/bold] [dim](↑/↓ to move, enter to confirm)[/dim]"
 )
@@ -39,6 +39,7 @@ PROMPT_LAUNCH_YES = "Launch {agent} now and hand it this prompt"
 PROMPT_LAUNCH_NO = "Skip — I'll paste the prompt into an agent myself"
 # Shown before the launch confirmation so the user sees where it runs and the exact prompt.
 MSG_LAUNCH_PLAN = "Next step: let {agent} deploy and run the sample pipeline on dltHub for you."
+MSG_LAUNCH_PLAN_SNOWFLAKE = "Next step: let {agent} deploy the Jaffle Shop sample to Snowflake with you."
 MSG_LAUNCH_PLAN_RESOLVE = "Setup hit an error — let {agent} help resolve it and finish onboarding."
 
 
@@ -73,13 +74,15 @@ ERROR_NO_AGENT_NON_INTERACTIVE = (
     "dlt could not pick the coding agent, and this is a non-interactive run so the agent picker "
     "can't be shown:\n\n{reason}\n\n"
     "Re-run with --agent <name>. If you are the coding agent running this command, pick yourself:\n"
-    "  Claude Code  → --agent claude\n"
-    "  Codex        → --agent codex\n"
-    "  Cursor       → --agent cursor\n"
-    "  Cortex Code  → --agent cortex"
+    "{options}"
+)
+ERROR_NO_AGENT_OPTION = "  {label:<12} → --agent {agent}"
+ERROR_SNOWFLAKE_AGENT = "--snowflake does not support --agent {agent}. Pick one of: {supported}."
+ERROR_SNOWFLAKE_CLIENT_SOURCE = (
+    "--dlthub-client-source cannot be used with --snowflake: that workspace has no dlthub-client."
 )
 ERROR_AGENT_NOT_SUPPORTED = (
-    "dlt set up {agent} in {project_dir}, but the onboarding toolkit supports only {supported}. "
+    "dlt set up {agent} in {project_dir}, but the {toolkit} toolkit supports only {supported}. "
     "Remove the directory and re-run with --agent <name>."
 )
 
@@ -174,6 +177,8 @@ STEPS_LABEL_CD = "Change into the workspace:"
 STEPS_LABEL_RUN_SAMPLE_SHOP = "Run the sample shop pipeline in dltHub (you'll be prompted to connect/login):"
 STEPS_LABEL_VIEW_SAMPLE_SHOP_RUNS = "View runs for the sample shop pipeline:"
 STEPS_LABEL_EDIT_PIPELINE = "Edit pipeline.py to swap in your own source, then re-run."
+STEPS_LABEL_RUN_JAFFLE_SHOP_LOCALLY = "Load the sample into DuckDB on this machine:"
+STEPS_LABEL_DEPLOY_TO_SNOWFLAKE = "Ask your coding agent to deploy the workspace to Snowflake."
 STEPS_LABEL_HANDOFF = "Start your coding agent in {project_dir} and paste this prompt:"
 HINT_PROMPT_COPIED = "✓ Already copied to your clipboard — just paste it in."
 STEPS_LABEL_INSTALL_UV = "Install uv:"
@@ -185,12 +190,25 @@ CMD_INSTALL_UV_UNIX = "curl -LsSf https://astral.sh/uv/install.sh | sh"
 CMD_UV_SYNC = "uv sync"
 CMD_DLTHUB_RUN_SAMPLE_SHOP = "uv run dlthub run load_sample_shop"
 CMD_DLTHUB_JOB_RUNS_SHOW_SAMPLE_SHOP = "uv run dlthub job runs show pipeline.load_sample_shop"
+CMD_DLTHUB_LOCAL_RUN_JAFFLE_SHOP = "uv run dlthub local run load_jaffle_shop"
 CMD_CD = "cd {project_dir}"
 CMD_DEPLOY_RUN_HANDOFF_PROMPT = (
     "Scaffolding, login, and playground connection are done, and the dltHub AI agent files "
     "are installed in this workspace. To continue in this same session, use the "
     "`{skill}` skill to deploy and run the sample pipeline. "
     "The skill is located at {skill_path}."
+)
+CMD_SNOWFLAKE_HANDOFF_PROMPT = (
+    "The Jaffle Shop sample workspace is ready, and the dltHub AI agent files are installed in it. Its jobs run in "
+    "the user's Snowflake account. To continue in this same session, first ask the user:\n\n"
+    "Has your admin installed the dltHub app in Snowflake and set up the `prod` environment?\n\n"
+    "- Yes: use the `{skill}` skill, then `setup-snowflake-workspace`, `setup-snowflake-data-connection` and "
+    "`deploy-snowflake-workspace`.\n"
+    "- No, and the user is the Snowflake admin: use the `admin-init-context-runner` skill, then continue as for yes.\n"
+    "- No, and someone else is the admin: write the message for the admin, as step 6 of the "
+    "`setup-snowflake-workspace` skill says. Meanwhile, offer to run the sample on this machine: "
+    f"`{CMD_DLTHUB_LOCAL_RUN_JAFFLE_SHOP}`.\n\n"
+    "The skills are located in {skills_path}."
 )
 CMD_RESOLVE_HANDOFF_PROMPT = (
     "Workspace setup hit an error during dltHub login / playground connection:\n\n"

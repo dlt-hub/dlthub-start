@@ -8,8 +8,9 @@ from typing import cast
 import beaupy
 
 from . import strings
-from .config import AGENTS, COLOR_CYAN, RECOMMENDED
+from .config import COLOR_CYAN
 from .display import console
+from .samples import Sample
 
 CURSOR = "❯"
 CURSOR_STYLE = COLOR_CYAN
@@ -30,25 +31,30 @@ def _echo_selection(value: str) -> None:
     console.print(f"[{CURSOR_STYLE}]{TICK_CHAR}[/{CURSOR_STYLE}] [bold]{value}[/bold]")
 
 
-def choose_agent(default: str = RECOMMENDED.agent) -> str:
-    """Arrow-key select for the coding agent. Exactly one is chosen."""
-    agents = list(AGENTS)
+def choose_agent(sample: Sample) -> str:
+    """Arrow-key select for one of the coding agents of `sample`."""
+    agents = sample.agents
     options = [
         f"[bold]{agent}[/bold]"
         f"{strings.HINT_CODEX_SUFFIX if agent == 'codex' else ''}"
-        f"{RECOMMENDED_SUFFIX if agent == RECOMMENDED.agent else ''}"
+        f"{RECOMMENDED_SUFFIX if agent == sample.recommended_agent else ''}"
         for agent in agents
     ]
-    default_index = agents.index(default) if default in agents else 0
 
-    console.print(strings.PROMPT_AGENT_HEADER.format(lead=strings.PROMPT_AGENT_LEAD_SETUP))
+    console.print(
+        strings.PROMPT_AGENT_HEADER.format(
+            agents="/".join(agent.capitalize() for agent in agents),
+            platform=sample.platform,
+            lead=strings.PROMPT_AGENT_LEAD_SETUP,
+        )
+    )
     index = cast(
         int,
         beaupy.select(
             options,
             cursor=CURSOR,
             cursor_style=CURSOR_STYLE,
-            cursor_index=default_index,
+            cursor_index=agents.index(sample.recommended_agent),
             return_index=True,
         ),
     )

@@ -14,7 +14,6 @@ import yaml
 from packaging.version import Version
 
 from . import strings
-from .config import ONE_SHOT_TOOLKIT
 from .errors import AgentNotSelectedError, DlthubCommandError, WorkspaceError
 from .uv import DLTHUB_PYTHON_ARGS, format_captured, get_app_control_hint, isolated_project_env
 
@@ -33,6 +32,8 @@ class DlthubStep:
     """Arguments of the `dlthub` command."""
     autoselect_agent: bool = False
     """True when dlt picks the coding agent itself."""
+    toolkit: str | None = None
+    """The toolkit that the step installs."""
 
 
 @dataclass(frozen=True)
@@ -66,9 +67,9 @@ def harness_step(location: str, branch: str | None) -> DlthubStep:
     return DlthubStep("ai init", [*_GLOBAL_ARGS, *args])
 
 
-def toolkit_step() -> DlthubStep:
-    """Installs the one-shot toolkit for the coding agent that `dlthub init` set up."""
-    return DlthubStep("toolkit install", [*_GLOBAL_ARGS, "ai", "toolkit", "install", ONE_SHOT_TOOLKIT])
+def toolkit_step(toolkit: str) -> DlthubStep:
+    """Installs `toolkit` for the coding agent that `dlthub init` set up."""
+    return DlthubStep("toolkit install", [*_GLOBAL_ARGS, "ai", "toolkit", "install", toolkit], toolkit=toolkit)
 
 
 def get_dlthub_command() -> list[str]:
@@ -122,8 +123,8 @@ def get_failure_hint(step: DlthubStep, output: str) -> str | None:
     """What to do next after `step` failed."""
     if hint := get_app_control_hint(output):
         return hint
-    if step.name == "toolkit install":
-        return strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=ONE_SHOT_TOOLKIT)
+    if step.toolkit is not None:
+        return strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=step.toolkit)
     return None
 
 
@@ -133,17 +134,19 @@ def read_installed_agent(project_dir: Path) -> str | None:
     return agent if isinstance(agent, str) else None
 
 
-def read_installed_entry_skill(project_dir: Path) -> EntrySkill:
-    """The coding agent and the entry skill of the one-shot toolkit, from the toolkits index."""
-    toolkit = _get_mapping(_get_mapping(_read_toolkits_index(project_dir), "toolkits"), ONE_SHOT_TOOLKIT)
-    agent, name = toolkit.get("agent"), toolkit.get("workflow_entry_skill")
-    for file_name in _get_mapping(toolkit, "files"):
-        skill_file = Path(file_name)
-        if name and skill_file.name == "SKILL.md" and skill_file.parent.name == name and isinstance(agent, str):
-            return EntrySkill(agent=agent, name=name, path=skill_file.parent)
-    raise WorkspaceError(
-        strings.ERROR_NO_ENTRY_SKILL.format(toolkit=ONE_SHOT_TOOLKIT, path=project_dir / TOOLKITS_INDEX)
-    )
+def read_installed_entry_skill(project_dir: Path, toolkit: str) -> EntrySkill:
+    """The coding agent and the entry skill of `toolkit`, from the toolkits index."""
+    toolkits = _get_mapping(_read_toolkits_index(project_dir), "toolkits")
+    entry = _get_mapping(toolkits, toolkit)
+    agent, name = entry.get("agent"), entry.get("workflow_entry_skill")
+    if name and isinstance(agent, str):
+        # the entry skill can belong to a toolkit that this one depends on
+        for installed in (toolkit, *toolkits):
+            for file_name in _get_mapping(_get_mapping(toolkits, installed), "files"):
+                skill_file = Path(file_name)
+                if skill_file.name == "SKILL.md" and skill_file.parent.name == name:
+                    return EntrySkill(agent=agent, name=name, path=skill_file.parent)
+    raise WorkspaceError(strings.ERROR_NO_ENTRY_SKILL.format(toolkit=toolkit, path=project_dir / TOOLKITS_INDEX))
 
 
 def _read_toolkits_index(project_dir: Path) -> Any:

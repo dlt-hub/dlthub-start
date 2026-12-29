@@ -1,0 +1,4 @@
+# dev profile: local runs load to DuckDB (file in .dlt/data/dev/)
+
+[destination.warehouse]
+destination_type = "duckdb"

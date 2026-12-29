@@ -61,6 +61,7 @@ still counts as empty.
 | Option | Effect |
 | --- | --- |
 | `--agent NAME` | Coding agent to set up: `claude`, `codex`, `cursor` or `cortex`. dlt detects it when omitted. |
+| `--snowflake` | Private Preview. Create a workspace whose jobs run in your Snowflake account, see [Snowflake](#snowflake). |
 | `--verbose`, `-v` | Stream the output of `dlthub` and `uv`. |
 | `--no-telemetry` | Disable usage telemetry for this run, also in the `dlthub` commands it runs. |
 | `--api-base-url URL`, `--auth-base-url URL` | Point the workspace at a non-prod dltHub runtime. |
@@ -71,9 +72,23 @@ still counts as empty.
 uvx dlthub-start@latest                  # interactive setup in the current (empty) directory — recommended
 uvx dlthub-start@latest --agent codex    # name the coding agent instead of detecting it
 uvx dlthub-start@latest my-workspace     # create and initialize a subdirectory
+uvx dlthub-start@latest --snowflake      # jobs that run in your Snowflake account
 ```
 
 If you pass a target directory, the agent files live one level down, so launch your coding agent from *inside* it.
+
+## Snowflake
+
+`--snowflake` creates a workspace whose jobs run in your Snowflake account instead of on the dltHub platform. dltHub on
+Snowflake is in Private Preview: contact dltHub for access. The steps are the same, with these differences:
+
+- The sample loads the public Jaffle Shop API and builds a small star schema. Its `dev` profile uses DuckDB, so the
+  jobs run on your machine without credentials: `uv run dlthub local run load_jaffle_shop`.
+- The workspace depends on `dlthub-snowflake` instead of `dlthub-client`.
+- It installs the `snowflake-platform` toolkit, which supports Cortex Code and Claude Code.
+- There is no dltHub login and no playground workspace. The hand-off prompt asks whether your Snowflake admin has
+  installed the dltHub app and set up its `prod` environment. If not, the agent starts with the admin setup, else with
+  the deployment.
 
 ## Running from a coding agent
 

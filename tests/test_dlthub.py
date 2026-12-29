@@ -6,7 +6,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from create_dlthub_workspace import dlthub, strings
-from create_dlthub_workspace.config import ONE_SHOT_TOOLKIT
 from create_dlthub_workspace.dlthub import (
     TOOLKITS_INDEX,
     WORKSPACE_MARKER,
@@ -42,6 +41,24 @@ toolkits:
       {skills}/deploy-run-sample-pipeline/SKILL.md:
         sha3_256: ghi
 """
+# the entry skill of `snowflake-platform` belongs to `local-workspace`, which it depends on
+SNOWFLAKE_INDEX_TEXT = """engine_version: 1
+toolkits:
+  init:
+    agent: claude
+    files: {}
+  local-workspace:
+    agent: claude
+    files:
+      .claude/skills/prepare-deployment/SKILL.md:
+        sha3_256: abc
+  snowflake-platform:
+    workflow_entry_skill: prepare-deployment
+    agent: claude
+    files:
+      .claude/skills/setup-snowflake-workspace/SKILL.md:
+        sha3_256: def
+"""
 
 
 def _write_index(project_dir: Path, text: str) -> None:
@@ -74,8 +91,8 @@ def test_init_step(agent: str | None, agent_args: list[str], autoselect: bool) -
 
 
 def test_toolkit_step_installs_for_the_agent_that_init_set_up() -> None:
-    step = toolkit_step()
-    assert step.args == ["--non-interactive", "-y", "ai", "toolkit", "install", ONE_SHOT_TOOLKIT]
+    step = toolkit_step("one-shot")
+    assert step.args == ["--non-interactive", "-y", "ai", "toolkit", "install", "one-shot"]
     assert "--agent" not in step.args
 
 
@@ -109,7 +126,7 @@ def test_harness_step_resolves_a_local_path_against_the_current_directory(
         pytest.param(init_step("ws", None), 255, False, AgentNotSelectedError, id="autoselect-failed"),
         pytest.param(init_step("ws", None), 255, True, DlthubCommandError, id="failed-after-writing"),
         pytest.param(init_step("ws", "claude"), 255, False, DlthubCommandError, id="named-agent-failed"),
-        pytest.param(toolkit_step(), 1, True, DlthubCommandError, id="toolkit-failed"),
+        pytest.param(toolkit_step("one-shot"), 1, True, DlthubCommandError, id="toolkit-failed"),
     ],
 )
 def test_raise_on_failure(
@@ -127,7 +144,7 @@ def test_raise_on_failure(
     assert type(exc_info.value) is raised
     assert exc_info.value.output == "ERROR: boom"
     expected_hint = (
-        strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=ONE_SHOT_TOOLKIT) if step.name == "toolkit install" else None
+        strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit="one-shot") if step.name == "toolkit install" else None
     )
     assert exc_info.value.hint == expected_hint
 
@@ -145,8 +162,16 @@ def test_reads_the_agent_and_the_entry_skill_from_the_toolkits_index(tmp_path: P
     _write_index(tmp_path, TOOLKITS_INDEX_TEXT.format(agent=agent, skills=skills))
 
     assert read_installed_agent(tmp_path) == agent
-    assert read_installed_entry_skill(tmp_path) == EntrySkill(
+    assert read_installed_entry_skill(tmp_path, "one-shot") == EntrySkill(
         agent=agent, name="deploy-run-sample-pipeline", path=Path(skills) / "deploy-run-sample-pipeline"
+    )
+
+
+def test_finds_an_entry_skill_that_another_toolkit_installed(tmp_path: Path) -> None:
+    _write_index(tmp_path, SNOWFLAKE_INDEX_TEXT)
+
+    assert read_installed_entry_skill(tmp_path, "snowflake-platform") == EntrySkill(
+        agent="claude", name="prepare-deployment", path=Path(".claude/skills/prepare-deployment")
     )
 
 
@@ -166,7 +191,7 @@ def test_reads_the_agent_and_the_entry_skill_from_the_toolkits_index(tmp_path: P
 def test_reading_an_index_without_the_entry_skill_raises(tmp_path: Path, text: str) -> None:
     _write_index(tmp_path, text)
     with pytest.raises(WorkspaceError):
-        read_installed_entry_skill(tmp_path)
+        read_installed_entry_skill(tmp_path, "one-shot")
 
 
 def test_read_installed_agent_without_an_agent(tmp_path: Path) -> None:
@@ -211,14 +236,14 @@ def test_run_step_returns_the_exit_code_and_the_output(tmp_path: Path) -> None:
 def test_run_step_raises_when_dlthub_does_not_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dlthub.subprocess, "run", MagicMock(side_effect=OSError("exec failed")))
     with pytest.raises(WorkspaceError):
-        run_step(["/missing/python"], toolkit_step(), tmp_path, {})
+        run_step(["/missing/python"], toolkit_step("one-shot"), tmp_path, {})
 
 
 def test_run_step_explains_an_app_control_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     blocked = OSError("[WinError 4551] An Application Control policy has blocked this file")
     monkeypatch.setattr(dlthub.subprocess, "run", MagicMock(side_effect=blocked))
     with pytest.raises(WorkspaceError, match="Smart App Control"):
-        run_step(["python.exe"], toolkit_step(), tmp_path, {})
+        run_step(["python.exe"], toolkit_step("one-shot"), tmp_path, {})
 
 
 def test_dlthub_command_runs_dlthub_with_this_python(tmp_path: Path) -> None:

@@ -1,3 +1,4 @@
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from create_dlthub_workspace.scaffold import (
     validate_target_dir,
 )
 
-SAMPLE = SCAFFOLDS_DIR / "minimal_workspace"
+SAMPLES = [SCAFFOLDS_DIR / name for name in ("minimal_workspace", "snowflake_workspace")]
 
 
 def _occupy(path: Path) -> Path:
@@ -24,12 +25,32 @@ def _occupy(path: Path) -> Path:
     return path
 
 
-def test_sample_ships_code_and_no_workspace_files() -> None:
-    for name in ("pipeline.py", "__deployment__.py", "README.md", "notebooks", ".scripts"):
-        assert (SAMPLE / name).exists(), name
+@pytest.mark.parametrize(
+    "scaffold, shipped, settings",
+    [
+        pytest.param(
+            "minimal_workspace",
+            ("pipeline.py", "__deployment__.py", "README.md", "notebooks", ".scripts"),
+            set(),
+            id="minimal",
+        ),
+        pytest.param(
+            "snowflake_workspace",
+            ("ingestion.py", "pipelines.py", "__deployment__.py", "README.md", "transformations"),
+            {"dev.config.toml", "prod.config.toml"},
+            id="snowflake",
+        ),
+    ],
+)
+def test_sample_ships_code_and_no_workspace_files(scaffold: str, shipped: tuple[str, ...], settings: set[str]) -> None:
+    sample = SCAFFOLDS_DIR / scaffold
+    for name in shipped:
+        assert (sample / name).exists(), name
     # `dlthub init` and the AI harness create these when the workspace is created
-    for name in ("pyproject.toml", "uv.lock", ".python-version", ".gitignore", ".dlt", "_agents"):
-        assert not (SAMPLE / name).exists(), name
+    for name in ("pyproject.toml", "uv.lock", ".python-version", ".gitignore", ".dlthub", "_agents"):
+        assert not (sample / name).exists(), name
+    # only the profiles of the sample, which `dlthub init` does not write
+    assert {path.name for path in sample.glob(".dlt/*")} == settings
 
 
 def test_copy_sample_code_adds_to_the_workspace_without_runtime_artifacts(tmp_path: Path) -> None:
@@ -48,6 +69,21 @@ def test_copy_sample_code_adds_to_the_workspace_without_runtime_artifacts(tmp_pa
     assert not list(project_dir.rglob("*.pyc"))
 
 
+def test_copy_sample_code_adds_the_profiles_next_to_the_workspace_settings(tmp_path: Path) -> None:
+    (tmp_path / ".dlt").mkdir()
+    (tmp_path / ".dlt" / "config.toml").write_text("[runtime]\n", encoding="utf-8")
+
+    copy_sample_code(tmp_path, scaffold="snowflake_workspace")
+
+    destinations = {
+        profile: tomllib.loads((tmp_path / ".dlt" / f"{profile}.config.toml").read_text(encoding="utf-8"))
+        for profile in ("dev", "prod")
+    }
+    assert destinations["dev"]["destination"]["warehouse"]["destination_type"] == "duckdb"
+    assert destinations["prod"]["destination"]["warehouse"]["destination_type"] == "snowflake"
+    assert (tmp_path / ".dlt" / "config.toml").read_text(encoding="utf-8") == "[runtime]\n"
+
+
 def test_copy_sample_code_raises_for_unknown_scaffold(tmp_path: Path) -> None:
     with pytest.raises(ScaffoldError):
         copy_sample_code(tmp_path, scaffold="does-not-exist")
@@ -59,9 +95,10 @@ def test_validate_scaffold_name() -> None:
         validate_scaffold_name("does-not-exist")
 
 
-def test_benign_entries_are_disjoint_from_the_sample_code() -> None:
+@pytest.mark.parametrize("sample", SAMPLES, ids=lambda sample: sample.name)
+def test_benign_entries_are_disjoint_from_the_sample_code(sample: Path) -> None:
     # a benign name that the sample also ships would be clobbered on in-place init
-    shipped = {p.name for p in SAMPLE.iterdir()} - _ignore_runtime(str(SAMPLE), [p.name for p in SAMPLE.iterdir()])
+    shipped = {p.name for p in sample.iterdir()} - _ignore_runtime(str(sample), [p.name for p in sample.iterdir()])
     assert BENIGN_ENTRIES.isdisjoint(shipped)
 
 

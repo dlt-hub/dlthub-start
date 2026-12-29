@@ -10,12 +10,12 @@ from pathlib import Path
 
 from . import strings, telemetry
 from .config import (
+    AGENT_LABELS,
     AGENT_LAUNCH_COMMANDS,
     AGENTS,
     DISTRIBUTION_NAME,
-    ONE_SHOT_TOOLKIT,
     PLAYGROUND_WORKSPACE,
-    RECOMMENDED,
+    RECOMMENDED_INSTALL_UV,
 )
 from .display import (
     console,
@@ -35,6 +35,7 @@ from .display import (
 )
 from .dlthub import (
     DlthubStep,
+    EntrySkill,
     build_env,
     get_dlthub_command,
     get_dlt_version,
@@ -54,6 +55,7 @@ from .project_metadata import (
     normalize_project_name,
 )
 from .prompts import choose_agent, confirm, stdin_is_interactive
+from .samples import SAMPLE_SHOP, SNOWFLAKE_JAFFLE_SHOP, Sample
 from .scaffold import copy_sample_code, resolve_workspace_target, validate_scaffold_name, validate_target_dir
 from .uv import execute_uv_install, find_uv, run_uv_sync, run_workspace_dlthub
 
@@ -104,7 +106,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=AGENTS,
         help=(
             f"Coding agent to set up ({', '.join(AGENTS)}). dlt detects it when omitted; "
-            f"if it can't, you're prompted to choose (default: {RECOMMENDED.agent})."
+            f"if it can't, you're prompted to choose (default: {SAMPLE_SHOP.recommended_agent})."
+        ),
+    )
+    parser.add_argument(
+        "--snowflake",
+        action="store_true",
+        help=(
+            "Private Preview. Create a workspace whose jobs run in your Snowflake account, with the "
+            f"{SNOWFLAKE_JAFFLE_SHOP.toolkit} toolkit. Supports --agent {' and '.join(SNOWFLAKE_JAFFLE_SHOP.agents)}."
         ),
     )
     parser.add_argument(
@@ -170,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_io_on_windows()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if conflict := _find_option_conflict(args):
+        parser.error(conflict)
     telemetry.init(no_telemetry=args.no_telemetry, interactive=stdin_is_interactive())
 
     try:
@@ -203,6 +215,20 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _select_sample(args: argparse.Namespace) -> Sample:
+    return SNOWFLAKE_JAFFLE_SHOP if args.snowflake else SAMPLE_SHOP
+
+
+def _find_option_conflict(args: argparse.Namespace) -> str | None:
+    """Why the options cannot be used together, found before anything is created."""
+    sample = _select_sample(args)
+    if args.agent is not None and args.agent not in sample.agents:
+        return strings.ERROR_SNOWFLAKE_AGENT.format(agent=args.agent, supported=", ".join(sample.agents))
+    if args.snowflake and args.dlthub_client_source:
+        return strings.ERROR_SNOWFLAKE_CLIENT_SOURCE
+    return None
+
+
 def run(args: argparse.Namespace) -> None:
     interactive = stdin_is_interactive()
     # Banner is decorative — skip it in non-TTY runs where it's just log noise.
@@ -216,8 +242,8 @@ def run(args: argparse.Namespace) -> None:
         err_console.print(strings.MSG_TESTING_SHORTCUT_NOTE)
 
     verbose = args.verbose
-    scaffold = RECOMMENDED.scaffold
-    validate_scaffold_name(scaffold)
+    sample = _select_sample(args)
+    validate_scaffold_name(sample.scaffold)
     telemetry.add_properties(dlt_version=str(get_dlt_version()))
 
     resolution = resolve_workspace_target(args.project_dir)
@@ -229,36 +255,38 @@ def run(args: argparse.Namespace) -> None:
     if uv_executable is None:
         # without a terminal the prompt cannot be shown, so its recommended answer applies
         if args.setup_only or not interactive:
-            install_uv = RECOMMENDED.install_uv
+            install_uv = RECOMMENDED_INSTALL_UV
             if install_uv:
                 console.print(strings.MSG_INSTALLING_UV)
         else:
-            install_uv = confirm(strings.PROMPT_INSTALL_UV, recommended=RECOMMENDED.install_uv)
+            install_uv = confirm(strings.PROMPT_INSTALL_UV, recommended=RECOMMENDED_INSTALL_UV)
         if install_uv:
             uv_executable = execute_uv_install(verbose=verbose)
 
     dlthub = get_dlthub_command()
     env = build_env(uv_executable, telemetry_off=telemetry.is_opted_out(args.no_telemetry))
     package_name = normalize_project_name(project_dir.name)
-    _init_workspace(dlthub, project_dir, env, package_name, args, interactive=interactive)
+    _init_workspace(dlthub, project_dir, env, package_name, args, sample, interactive=interactive)
     agent = read_installed_agent(project_dir)
-    if agent not in AGENTS:
+    if agent not in sample.agents:
         raise WorkspaceError(
-            strings.ERROR_AGENT_NOT_SUPPORTED.format(agent=agent, project_dir=project_dir, supported=", ".join(AGENTS))
+            strings.ERROR_AGENT_NOT_SUPPORTED.format(
+                agent=agent, project_dir=project_dir, toolkit=sample.toolkit, supported=", ".join(sample.agents)
+            )
         )
 
     with substep(
-        strings.MSG_ADDING_SAMPLE.format(toolkit=ONE_SHOT_TOOLKIT),
-        strings.MSG_SAMPLE_ADDED.format(toolkit=ONE_SHOT_TOOLKIT),
+        strings.MSG_ADDING_SAMPLE.format(toolkit=sample.toolkit),
+        strings.MSG_SAMPLE_ADDED.format(toolkit=sample.toolkit),
         verbose=verbose,
     ):
         if args.harness_location:
             _run_dlthub(
                 dlthub, harness_step(args.harness_location, args.harness_branch), project_dir, env, verbose=verbose
             )
-        _run_dlthub(dlthub, toolkit_step(), project_dir, env, verbose=verbose)
-        copy_sample_code(project_dir, scaffold=scaffold)
-        apply_sample_settings(project_dir)
+        _run_dlthub(dlthub, toolkit_step(sample.toolkit), project_dir, env, verbose=verbose)
+        copy_sample_code(project_dir, scaffold=sample.scaffold)
+        apply_sample_settings(project_dir, sample)
         if args.api_base_url or args.auth_base_url:
             apply_runtime_base_urls(project_dir, api_base_url=args.api_base_url, auth_base_url=args.auth_base_url)
         if args.dlthub_client_source:
@@ -266,50 +294,42 @@ def run(args: argparse.Namespace) -> None:
     if uv_executable is not None and not args.scaffold_only:
         with substep(strings.MSG_INSTALLING_DEPENDENCIES, strings.MSG_WORKSPACE_READY, verbose=verbose) as show_status:
             run_uv_sync(uv_executable, project_dir, verbose=verbose, on_status=show_status)
-    entry_skill = read_installed_entry_skill(project_dir)
+    entry_skill = read_installed_entry_skill(project_dir, sample.toolkit)
     telemetry.add_properties(agent=agent)
     substep_detail(strings.MSG_CODING_AGENT.format(agent=agent))
     substep_detail(strings.MSG_PACKAGE_NAME.format(package_name=package_name))
-    print_created_tree(scaffold)
+    print_created_tree(sample)
 
     if uv_executable is None:
         console.print(strings.MSG_SKIPPED_UV_AND_SYNC)
-        print_next_steps(project_dir, scaffold=scaffold, needs_uv_install=True, needs_deps=True)
+        print_next_steps(project_dir, sample=sample, needs_uv_install=True, needs_deps=True)
         return
 
     if args.scaffold_only:
         console.print(strings.MSG_SKIPPED_SYNC)
-        print_next_steps(project_dir, scaffold=scaffold, needs_deps=True)
+        print_next_steps(project_dir, sample=sample, needs_deps=True)
         return
 
     if args.setup_only:
         console.print()
-        print_next_steps(project_dir, scaffold=scaffold)
+        print_next_steps(project_dir, sample=sample)
         return
 
     setup_error: str | None = None
-    try:
-        _login_and_connect_playground(uv_executable, project_dir, verbose=verbose, interactive=interactive)
-    except UvError as exc:
-        setup_error = str(exc)
-        print_error(strings.MSG_SETUP_FAILED, setup_error)
+    if sample.connects_playground:
+        try:
+            _login_and_connect_playground(uv_executable, project_dir, verbose=verbose, interactive=interactive)
+        except UvError as exc:
+            setup_error = str(exc)
+            print_error(strings.MSG_SETUP_FAILED, setup_error)
 
-    skill_path = project_dir / entry_skill.path
-    plan_skill_path = entry_skill.path.as_posix()
     if setup_error is None:
-        plan = strings.MSG_LAUNCH_PLAN
-        headline = strings.TITLE_ALL_SET
-        handoff_prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill=entry_skill.name, skill_path=skill_path)
-        plan_prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill=entry_skill.name, skill_path=plan_skill_path)
+        plan, headline, template = sample.launch_plan, strings.TITLE_ALL_SET, sample.handoff_prompt
     else:
-        plan = strings.MSG_LAUNCH_PLAN_RESOLVE
-        headline = strings.TITLE_ALMOST_THERE
-        handoff_prompt = strings.CMD_RESOLVE_HANDOFF_PROMPT.format(
-            skill=entry_skill.name, skill_path=skill_path, error=setup_error
-        )
-        plan_prompt = strings.CMD_RESOLVE_HANDOFF_PROMPT.format(
-            skill=entry_skill.name, skill_path=plan_skill_path, error=strings.HINT_ERROR_SHOWN_ABOVE
-        )
+        plan, headline = strings.MSG_LAUNCH_PLAN_RESOLVE, strings.TITLE_ALMOST_THERE
+        template = strings.CMD_RESOLVE_HANDOFF_PROMPT
+    handoff_prompt = _format_handoff(template, entry_skill, setup_error, project_dir=project_dir)
+    plan_prompt = _format_handoff(template, entry_skill, strings.HINT_ERROR_SHOWN_ABOVE)
 
     if interactive and _agent_launchable(agent):
         print_launch_plan(plan.format(agent=agent), project_dir, plan_prompt)
@@ -328,15 +348,32 @@ def run(args: argparse.Namespace) -> None:
     prompt_copied = copy_to_clipboard(handoff_prompt)
     print_next_steps(
         project_dir,
-        scaffold=scaffold,
+        sample=sample,
         agent_prompt=handoff_prompt,
         headline=headline,
         prompt_copied=prompt_copied,
     )
 
 
+def _format_handoff(
+    template: str, entry_skill: EntrySkill, error: str | None, *, project_dir: Path | None = None
+) -> str:
+    """The hand-off prompt, with the skills relative to the workspace unless `project_dir` is given."""
+    skill_path, skills_path = entry_skill.path.as_posix(), entry_skill.path.parent.as_posix()
+    if project_dir is not None:
+        skill_path, skills_path = str(project_dir / skill_path), str(project_dir / skills_path)
+    return template.format(skill=entry_skill.name, skill_path=skill_path, skills_path=skills_path, error=error)
+
+
 def _init_workspace(
-    dlthub: list[str], project_dir: Path, env: dict[str, str], name: str, args: argparse.Namespace, *, interactive: bool
+    dlthub: list[str],
+    project_dir: Path,
+    env: dict[str, str],
+    name: str,
+    args: argparse.Namespace,
+    sample: Sample,
+    *,
+    interactive: bool,
 ) -> None:
     """Runs `dlthub init`, letting dlt pick the coding agent unless `--agent` names it."""
     validate_target_dir(project_dir)
@@ -347,7 +384,7 @@ def _init_workspace(
     try:
         _run_init(dlthub, init_step(name, args.agent), project_dir, env, verbose=args.verbose)
     except AgentNotSelectedError as exc:
-        agent = _choose_agent_after_autoselect(exc.output, args, interactive=interactive)
+        agent = _choose_agent_after_autoselect(exc.output, args, sample, interactive=interactive)
         _run_init(dlthub, init_step(name, agent), project_dir, env, verbose=args.verbose)
 
 
@@ -361,16 +398,21 @@ def _run_dlthub(dlthub: list[str], step: DlthubStep, project_dir: Path, env: dic
     raise_on_failure(step, returncode, output, project_dir)
 
 
-def _choose_agent_after_autoselect(output: str, args: argparse.Namespace, *, interactive: bool) -> str:
+def _choose_agent_after_autoselect(output: str, args: argparse.Namespace, sample: Sample, *, interactive: bool) -> str:
     """The agent to set up when dlt could not pick it."""
     if args.setup_only:
-        return RECOMMENDED.agent
+        return sample.recommended_agent
     if not interactive:
+        options = "\n".join(
+            strings.ERROR_NO_AGENT_OPTION.format(label=AGENT_LABELS[agent], agent=agent) for agent in sample.agents
+        )
         raise WorkspaceError(
-            strings.ERROR_NO_AGENT_NON_INTERACTIVE.format(reason=output.strip() or strings.HINT_ERROR_SHOWN_ABOVE)
+            strings.ERROR_NO_AGENT_NON_INTERACTIVE.format(
+                reason=output.strip() or strings.HINT_ERROR_SHOWN_ABOVE, options=options
+            )
         )
     print_agent_not_selected(output.strip())
-    return choose_agent()
+    return choose_agent(sample)
 
 
 def _agent_launchable(agent: str) -> bool:

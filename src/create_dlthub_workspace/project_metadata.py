@@ -4,26 +4,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from importlib.metadata import requires
 from pathlib import Path
 from typing import Any
 
 import tomlkit
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 from tomlkit.items import Array, Table
 from tomlkit.toml_document import TOMLDocument
 
 from . import strings
-from .config import (
-    SAMPLE_DEPENDENCIES,
-    SAMPLE_GITIGNORE_ADDITIONS,
-    SAMPLE_JOB_DEPENDENCIES,
-    SAMPLE_JOB_GROUP,
-    SAMPLE_MISSING_DEPENDENCIES,
-    SAMPLE_RUNTIME_CONFIG,
-    SAMPLE_UV_CONSTRAINTS,
-)
 from .errors import ScaffoldError
+from .samples import Sample
 
 GITIGNORE_MARKER = "# added by dlthub-start"
 
@@ -34,28 +29,36 @@ def normalize_project_name(name: str) -> str:
     return normalized or "dlthub-workspace"
 
 
-def apply_sample_settings(project_dir: Path) -> None:
-    """Adds the dependencies, settings and ignore rules of the sample code to the workspace."""
+def apply_sample_settings(project_dir: Path, sample: Sample) -> None:
+    """Adds the dependencies, settings and ignore rules of `sample` to the workspace."""
     pyproject_path = project_dir / "pyproject.toml"
     pyproject = _load_toml(pyproject_path)
     project = pyproject.get("project")
     if not isinstance(project, Table):
         raise ScaffoldError(strings.ERROR_NO_PROJECT_TABLE.format(path=pyproject_path))
+    if sample.min_python is not None:
+        _lower_requires_python(project, sample.min_python)
     dependencies = _get_array(project, "dependencies")
-    _merge_requirements(dependencies, SAMPLE_DEPENDENCIES)
-    _add_missing_requirements(dependencies, SAMPLE_MISSING_DEPENDENCIES)
-    job_group = _get_array(_get_table(pyproject, "dependency-groups"), SAMPLE_JOB_GROUP)
-    _move_requirements(dependencies, job_group, SAMPLE_JOB_DEPENDENCIES)
-    _add_missing_requirements(job_group, SAMPLE_JOB_DEPENDENCIES)
-    tool = _get_table(pyproject, "tool", super_table=True)
-    _merge_requirements(_get_array(_get_table(tool, "uv"), "constraint-dependencies"), SAMPLE_UV_CONSTRAINTS)
-    # replays the pre-built outputs of the notebook while its session snapshot is current
-    marimo = _get_table(_get_table(tool, "marimo", super_table=True), "runtime")
-    marimo["serve_cached_sessions_in_apps"] = True
+    if sample.dlt_extras is not None:
+        _set_dlt_extras(dependencies, sample.dlt_extras)
+    _remove_requirements(dependencies, sample.removed_dependencies)
+    _merge_requirements(dependencies, sample.dependencies)
+    _add_missing_requirements(dependencies, sample.missing_dependencies)
+    for name, specs in sample.dependency_groups.items():
+        group = _get_array(_get_table(pyproject, "dependency-groups"), name)
+        _move_requirements(dependencies, group, specs)
+        _add_missing_requirements(group, specs)
+    if sample.uv_constraints:
+        uv = _get_table(_get_table(pyproject, "tool", super_table=True), "uv")
+        _merge_requirements(_get_array(uv, "constraint-dependencies"), sample.uv_constraints)
+    if sample.serve_cached_notebooks:
+        marimo = _get_table(_get_table(pyproject, "tool", super_table=True), "marimo", super_table=True)
+        _get_table(marimo, "runtime")["serve_cached_sessions_in_apps"] = True
     _write_toml(pyproject_path, pyproject)
 
-    _set_runtime_config(project_dir, SAMPLE_RUNTIME_CONFIG)
-    _append_gitignore(project_dir / ".gitignore", SAMPLE_GITIGNORE_ADDITIONS)
+    if sample.runtime_config:
+        _set_runtime_config(project_dir, sample.runtime_config)
+    _append_gitignore(project_dir / ".gitignore", sample.gitignore_additions)
 
 
 def apply_runtime_base_urls(
@@ -93,6 +96,48 @@ def apply_dlthub_client_source(project_dir: Path, source: str) -> None:
     entry.update({"path": str(source_path), "editable": True})
     sources["dlthub-client"] = entry
     _write_toml(pyproject_path, pyproject)
+
+
+def _lower_requires_python(project: Table, min_python: str) -> None:
+    specifiers = SpecifierSet(str(project.get("requires-python", "")))
+    lower = [spec for spec in specifiers if spec.operator == ">="]
+    if any(Version(spec.version) > Version(min_python) for spec in lower):
+        others = sorted(str(spec) for spec in specifiers if spec not in lower)
+        project["requires-python"] = ", ".join([f">={min_python}", *others])
+
+
+def _set_dlt_extras(requirements: Array, extras: Iterable[str]) -> None:
+    """Replaces the extras of `dlt`, and keeps the `dlthub` package that its `hub` extra installs."""
+    for index, item in enumerate(requirements):
+        if _requirement_name(item) != "dlt":
+            continue
+        requirement = Requirement(str(item))
+        had_hub = "hub" in requirement.extras
+        requirement.extras = set(extras)
+        requirements[index] = str(requirement)
+        if had_hub and "hub" not in requirement.extras:
+            _add_missing_requirements(requirements, _get_extra_requirements("dlt", "hub", only="dlthub"))
+        return
+
+
+def _get_extra_requirements(package: str, extra: str, *, only: str) -> list[str]:
+    """What `extra` of the installed `package` requires of the package `only`, without the marker."""
+    found = []
+    for spec in requires(package) or []:
+        requirement = Requirement(spec)
+        if canonicalize_name(requirement.name) != only or requirement.marker is None:
+            continue
+        if requirement.marker.evaluate({"extra": extra}):
+            requirement.marker = None
+            found.append(str(requirement))
+    return found
+
+
+def _remove_requirements(requirements: Array, names: Iterable[str]) -> None:
+    removed = set(names)
+    for index in reversed(range(len(requirements))):
+        if _requirement_name(requirements[index]) in removed:
+            del requirements[index]
 
 
 def _merge_requirements(requirements: Array, specs: Iterable[str]) -> None:

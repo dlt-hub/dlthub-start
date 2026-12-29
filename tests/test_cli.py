@@ -8,7 +8,7 @@ import pytest
 
 from create_dlthub_workspace import cli, strings, telemetry
 from create_dlthub_workspace.cli import _launch_agent, build_parser, main, run
-from create_dlthub_workspace.config import ONE_SHOT_TOOLKIT, PLAYGROUND_WORKSPACE, RECOMMENDED
+from create_dlthub_workspace.config import PLAYGROUND_WORKSPACE
 from create_dlthub_workspace.dlthub import WORKSPACE_MARKER, DlthubStep, EntrySkill
 from create_dlthub_workspace.errors import (
     DlthubCommandError,
@@ -16,10 +16,14 @@ from create_dlthub_workspace.errors import (
     WorkspaceDirectoryNotEmptyError,
     WorkspaceError,
 )
+from create_dlthub_workspace.samples import SAMPLE_SHOP, SNOWFLAKE_JAFFLE_SHOP
 from create_dlthub_workspace.scaffold import TargetResolution
 
 ENTRY_SKILL = EntrySkill(
     agent="claude", name="deploy-run-sample-pipeline", path=Path(".claude/skills/deploy-run-sample-pipeline")
+)
+SNOWFLAKE_ENTRY_SKILL = EntrySkill(
+    agent="cortex", name="prepare-deployment", path=Path(".cortex/skills/prepare-deployment")
 )
 SETUP_ERROR = "dlthub login blew up"
 AUTOSELECT_ERROR = "ERROR: Multiple AI coding agents detected: claude, cursor. Use --agent to specify one."
@@ -130,10 +134,33 @@ def test_parser_defaults_and_hidden_testing_shortcuts() -> None:
     assert shortcuts.setup_only and shortcuts.scaffold_only
 
 
-def test_parser_takes_only_the_agents_of_the_one_shot_toolkit(capsys) -> None:
+def test_parser_takes_only_known_agents(capsys) -> None:
     assert build_parser().parse_args(["ws", "--agent", "codex"]).agent == "codex"
     with pytest.raises(SystemExit):
         build_parser().parse_args(["ws", "--agent", "windsurf"])
+
+
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        pytest.param(["--agent", "codex"], "cortex, claude", id="agent-without-the-toolkit"),
+        pytest.param(["--dlthub-client-source", "/src/cli"], "--dlthub-client-source", id="client-source"),
+    ],
+)
+def test_snowflake_rejects_options_before_it_creates_anything(
+    monkeypatch: pytest.MonkeyPatch, capsys, options: list[str], reason: str
+) -> None:
+    run_mock = MagicMock()
+    monkeypatch.setattr(cli, "run", run_mock)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["ws", "--snowflake", *options])
+
+    assert exc_info.value.code == 2
+    assert reason in capsys.readouterr().err
+    run_mock.assert_not_called()
+    # without --snowflake the same options are fine
+    assert main(["ws", *options, "--no-telemetry"]) == 0
 
 
 @pytest.mark.parametrize(
@@ -175,14 +202,34 @@ def test_lets_dlt_pick_the_agent_then_installs_the_toolkit_and_hands_off(flow: F
         ["--non-interactive", "-y", "init", "--name", "test-workspace", "--dependencies", "pyproject", "--agent"]
     ]
     assert [step.name for step in flow.steps] == ["init", "toolkit install"]
-    assert flow.steps[-1].args[-4:] == ["ai", "toolkit", "install", ONE_SHOT_TOOLKIT]
+    assert flow.steps[-1].args[-4:] == ["ai", "toolkit", "install", SAMPLE_SHOP.toolkit]
     flow["choose_agent"].assert_not_called()
-    flow["copy_sample_code"].assert_called_once_with(flow.project_dir, scaffold=RECOMMENDED.scaffold)
-    flow["apply_sample_settings"].assert_called_once_with(flow.project_dir)
+    flow["copy_sample_code"].assert_called_once_with(flow.project_dir, scaffold=SAMPLE_SHOP.scaffold)
+    flow["apply_sample_settings"].assert_called_once_with(flow.project_dir, SAMPLE_SHOP)
     flow["run_uv_sync"].assert_called_once()
     assert flow["print_next_steps"].call_args.kwargs["agent_prompt"] == flow.handoff_prompt()
     assert telemetry._properties["agent"] == "claude"
     assert "dlt_version" in telemetry._properties
+
+
+def test_snowflake_installs_its_toolkit_and_hands_off_without_login(flow: Flow) -> None:
+    flow["read_installed_agent"].return_value = "cortex"
+    flow["read_installed_entry_skill"].return_value = SNOWFLAKE_ENTRY_SKILL
+
+    run(_args(snowflake=True))
+
+    assert flow.steps[-1].args[-1] == "snowflake-platform"
+    flow["copy_sample_code"].assert_called_once_with(flow.project_dir, scaffold="snowflake_workspace")
+    flow["apply_sample_settings"].assert_called_once_with(flow.project_dir, SNOWFLAKE_JAFFLE_SHOP)
+    flow["read_installed_entry_skill"].assert_called_once_with(flow.project_dir, "snowflake-platform")
+    flow["run_uv_sync"].assert_called_once()
+    flow["run_workspace_dlthub"].assert_not_called()
+
+    prompt = flow["_launch_agent"].call_args.kwargs["prompt"]
+    assert "Has your admin installed the dltHub app in Snowflake and set up the `prod` environment?" in prompt
+    assert "- Yes: use the `prepare-deployment` skill" in prompt
+    assert "the user is the Snowflake admin: use the `admin-init-context-runner` skill" in prompt
+    assert f"The skills are located in {flow.project_dir / '.cortex' / 'skills'}." in prompt
 
 
 def test_explicit_agent_is_passed_to_dlthub_init(flow: Flow) -> None:
@@ -197,32 +244,50 @@ def test_failed_autoselect_asks_for_the_agent_and_runs_init_again(flow: Flow, re
 
     _, output = render(lambda: run(_args()))
 
-    flow["choose_agent"].assert_called_once()
+    flow["choose_agent"].assert_called_once_with(SAMPLE_SHOP)
     assert [args[-1] for args in flow.init_args()] == ["--agent", "codex"]
     assert strings.MSG_AGENT_NOT_SELECTED in output
     assert AUTOSELECT_ERROR in output
 
 
-def test_failed_autoselect_without_a_terminal_fails_with_dlts_reason(flow: Flow) -> None:
+@pytest.mark.parametrize(
+    "snowflake, agents",
+    [
+        pytest.param(False, ["claude", "codex", "cursor", "cortex"], id="default"),
+        pytest.param(True, ["cortex", "claude"], id="snowflake"),
+    ],
+)
+def test_failed_autoselect_without_a_terminal_fails_with_dlts_reason(
+    flow: Flow, snowflake: bool, agents: list[str]
+) -> None:
     flow["stdin_is_interactive"].return_value = False
     flow.init_outcomes.append((255, AUTOSELECT_ERROR, False))
 
     with pytest.raises(WorkspaceError) as exc_info:
-        run(_args())
+        run(_args(snowflake=snowflake))
 
-    assert AUTOSELECT_ERROR in str(exc_info.value)
-    assert "--agent cortex" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert AUTOSELECT_ERROR in message
+    assert [line.split()[-1] for line in message.splitlines() if "→ --agent" in line] == agents
     assert len(flow.init_args()) == 1
     flow["copy_sample_code"].assert_not_called()
 
 
-def test_failed_autoselect_under_setup_only_uses_the_recommended_agent(flow: Flow) -> None:
+@pytest.mark.parametrize(
+    "snowflake, agent",
+    [
+        pytest.param(False, "claude", id="default"),
+        pytest.param(True, "cortex", id="snowflake"),
+    ],
+)
+def test_failed_autoselect_under_setup_only_uses_the_recommended_agent(flow: Flow, snowflake: bool, agent: str) -> None:
     flow.init_outcomes.append((255, AUTOSELECT_ERROR, False))
+    flow["read_installed_agent"].return_value = agent
 
-    run(_args(setup_only=True))
+    run(_args(setup_only=True, snowflake=snowflake))
 
     flow["choose_agent"].assert_not_called()
-    assert flow.init_args()[-1][-2:] == ["--agent", RECOMMENDED.agent]
+    assert flow.init_args()[-1][-2:] == ["--agent", agent]
 
 
 @pytest.mark.parametrize(
@@ -244,13 +309,23 @@ def test_other_init_failures_stop_without_asking(flow: Flow, agent: str | None, 
     assert len(flow.init_args()) == 1
 
 
-def test_stops_when_dlt_sets_up_an_agent_without_the_one_shot_toolkit(flow: Flow) -> None:
-    flow["read_installed_agent"].return_value = "windsurf"
+@pytest.mark.parametrize(
+    "snowflake, agent, toolkit",
+    [
+        pytest.param(False, "windsurf", "one-shot", id="default"),
+        pytest.param(True, "codex", "snowflake-platform", id="snowflake"),
+    ],
+)
+def test_stops_when_dlt_sets_up_an_agent_without_the_toolkit(
+    flow: Flow, snowflake: bool, agent: str, toolkit: str
+) -> None:
+    flow["read_installed_agent"].return_value = agent
 
     with pytest.raises(WorkspaceError) as exc_info:
-        run(_args())
+        run(_args(snowflake=snowflake))
 
-    assert "windsurf" in str(exc_info.value)
+    assert agent in str(exc_info.value)
+    assert toolkit in str(exc_info.value)
     assert [step.name for step in flow.steps] == ["init"]
     flow["copy_sample_code"].assert_not_called()
 
@@ -280,7 +355,7 @@ def test_failed_toolkit_install_says_how_to_finish(flow: Flow, monkeypatch: pyte
         run(_args())
 
     assert exc_info.value.step == "toolkit install"
-    assert exc_info.value.hint == strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=ONE_SHOT_TOOLKIT)
+    assert exc_info.value.hint == strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=SAMPLE_SHOP.toolkit)
     flow["copy_sample_code"].assert_not_called()
 
 
