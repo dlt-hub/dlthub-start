@@ -33,7 +33,8 @@ def sample_shop():
     )
 
 
-@run.pipeline("sample_shop_pipeline")
+# the platform installs the `playground` dependency group of pyproject.toml for this job
+@run.pipeline("sample_shop_pipeline", require={"dependency_groups": ["playground"]})
 def load_sample_shop():
     """Load sample shop data from the public REST API."""
 

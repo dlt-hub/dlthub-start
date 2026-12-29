@@ -12,6 +12,7 @@ from create_dlthub_workspace.dlthub import (
     WORKSPACE_MARKER,
     EntrySkill,
     build_env,
+    get_dlthub_command,
     harness_step,
     init_step,
     raise_on_failure,
@@ -201,7 +202,7 @@ def test_run_step_returns_the_exit_code_and_the_output(tmp_path: Path) -> None:
     script.write_text("import sys\nprint('created', sys.argv[1:])\nsys.exit(3)\n", encoding="utf-8")
     step = dlthub.DlthubStep("init", [str(script), "init"])
 
-    returncode, output = run_step(sys.executable, step, tmp_path, dict(os.environ))
+    returncode, output = run_step([sys.executable], step, tmp_path, dict(os.environ))
 
     assert returncode == 3
     assert "created ['init']" in output
@@ -210,4 +211,22 @@ def test_run_step_returns_the_exit_code_and_the_output(tmp_path: Path) -> None:
 def test_run_step_raises_when_dlthub_does_not_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dlthub.subprocess, "run", MagicMock(side_effect=OSError("exec failed")))
     with pytest.raises(WorkspaceError):
-        run_step("/missing/dlthub", toolkit_step(), tmp_path, {})
+        run_step(["/missing/python"], toolkit_step(), tmp_path, {})
+
+
+def test_run_step_explains_an_app_control_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocked = OSError("[WinError 4551] An Application Control policy has blocked this file")
+    monkeypatch.setattr(dlthub.subprocess, "run", MagicMock(side_effect=blocked))
+    with pytest.raises(WorkspaceError, match="Smart App Control"):
+        run_step(["python.exe"], toolkit_step(), tmp_path, {})
+
+
+def test_dlthub_command_runs_dlthub_with_this_python(tmp_path: Path) -> None:
+    # `-P` keeps the workspace off `sys.path`, where this file would replace the standard library module
+    (tmp_path / "typing.py").write_text("raise RuntimeError('imported from the workspace')\n", encoding="utf-8")
+    step = dlthub.DlthubStep("init", ["--version"])
+
+    returncode, output = run_step(get_dlthub_command(), step, tmp_path, build_env(None, telemetry_off=True))
+
+    assert returncode == 0, output
+    assert output.startswith("dlthub ")

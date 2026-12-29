@@ -22,6 +22,11 @@ and owns the (delta-based) storage, so data persists across runs. That's why
 `playground` appears nowhere in `.dlt/config.toml` or the `dlt` libraries: it is
 resolved in the backend.
 
+The packages that `playground` needs (`deltalake`, `s3fs`) are in the `playground`
+dependency group of `pyproject.toml`. The platform installs them for the jobs that
+name the group in `require`; `uv sync` leaves them out. If you need them locally, run
+`uv sync --group playground`.
+
 You *can* repoint it — to a built-in destination like `duckdb` or one you've
 configured yourself in `.dlt/config.toml`/secrets — but an arbitrary, unconfigured
 name fails the run. For this onboarding pipeline, keep `playground`: it's the

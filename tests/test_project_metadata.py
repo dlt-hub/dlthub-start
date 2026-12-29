@@ -7,6 +7,8 @@ import pytest
 from create_dlthub_workspace.config import (
     SAMPLE_DEPENDENCIES,
     SAMPLE_GITIGNORE_ADDITIONS,
+    SAMPLE_JOB_DEPENDENCIES,
+    SAMPLE_JOB_GROUP,
     SAMPLE_MISSING_DEPENDENCIES,
     SAMPLE_RUNTIME_CONFIG,
     SAMPLE_UV_CONSTRAINTS,
@@ -80,17 +82,17 @@ def test_apply_sample_settings_adds_what_the_sample_needs(workspace: Path) -> No
     pyproject = _toml(workspace / "pyproject.toml")
     dependencies = pyproject["project"]["dependencies"]
     # the marimo of `dlthub init` is replaced in place by the pin of the notebook snapshot
-    assert dependencies[:6] == [
+    assert dependencies[:5] == [
         "dlt[hub]==1.33.0",
         "duckdb>=0.9,<2",
         "ibis-framework>=12.0.0",
         "pyarrow>=16.0.0",
         "marimo==0.25.1",
-        "s3fs>=2022.4.0",
     ]
     # the other sample dependencies and the dlthub-client that it leaves out for Cortex Code are added
     added = [spec for spec in SAMPLE_DEPENDENCIES if not spec.startswith("marimo")]
-    assert dependencies[6:] == [*added, *SAMPLE_MISSING_DEPENDENCIES]
+    assert dependencies[5:] == [*added, *SAMPLE_MISSING_DEPENDENCIES]
+    assert sorted(pyproject["dependency-groups"][SAMPLE_JOB_GROUP]) == sorted(SAMPLE_JOB_DEPENDENCIES)
     assert pyproject["tool"]["uv"]["constraint-dependencies"] == list(SAMPLE_UV_CONSTRAINTS)
     assert pyproject["tool"]["marimo"]["runtime"]["serve_cached_sessions_in_apps"] is True
 
@@ -115,6 +117,17 @@ def test_apply_sample_settings_keeps_the_dlthub_client_that_dlthub_init_pins(wor
 
     dependencies = _toml(pyproject_path)["project"]["dependencies"]
     assert [d for d in dependencies if d.startswith("dlthub-client")] == ["dlthub-client==0.33.1"]
+
+
+def test_apply_sample_settings_moves_the_job_dependencies_with_their_pins(workspace: Path) -> None:
+    pyproject_path = workspace / "pyproject.toml"
+    pyproject_path.write_text(INIT_PYPROJECT.replace("s3fs>=2022.4.0", "s3fs>=2026.1"), encoding="utf-8")
+
+    apply_sample_settings(workspace)
+
+    pyproject = _toml(pyproject_path)
+    assert not [d for d in pyproject["project"]["dependencies"] if d.startswith(("s3fs", "deltalake"))]
+    assert pyproject["dependency-groups"][SAMPLE_JOB_GROUP] == ["s3fs>=2026.1", "deltalake>=0.25.1"]
 
 
 def test_apply_sample_settings_twice_changes_nothing(workspace: Path) -> None:

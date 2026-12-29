@@ -4,9 +4,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from create_dlthub_workspace import uv
+from create_dlthub_workspace import strings, uv
 from create_dlthub_workspace.errors import UvError
-from create_dlthub_workspace.uv import execute_uv_install, find_uv, run_uv_command, run_uv_sync
+from create_dlthub_workspace.uv import (
+    DLTHUB_PYTHON_ARGS,
+    execute_uv_install,
+    find_uv,
+    get_app_control_hint,
+    run_uv_sync,
+    run_workspace_dlthub,
+)
 
 
 @pytest.fixture
@@ -31,39 +38,79 @@ def test_run_uv_sync_drops_the_parent_python_environment(
     assert env["UV_CACHE_DIR"] == "/tmp/uv-cache"
 
 
-def test_run_uv_command_runs_in_the_project_directory(subprocess_run: MagicMock) -> None:
-    run_uv_command("/usr/local/bin/uv", project_dir=Path("/tmp/workspace"), args=["run", "dlthub", "--version"])
+def test_run_workspace_dlthub_uses_the_python_of_the_workspace(subprocess_run: MagicMock) -> None:
+    run_workspace_dlthub("/usr/local/bin/uv", Path("/tmp/workspace"), ["login"])
 
-    assert subprocess_run.call_args.args[0] == ["/usr/local/bin/uv", "run", "dlthub", "--version"]
+    # not `uv run dlthub`, which starts the launcher that Smart App Control can block
+    assert subprocess_run.call_args.args[0] == ["/usr/local/bin/uv", "run", "python", *DLTHUB_PYTHON_ARGS, "login"]
     assert subprocess_run.call_args.kwargs["cwd"] == Path("/tmp/workspace")
 
 
-@pytest.mark.parametrize("returncode", [pytest.param(0, id="success"), pytest.param(1, id="failure")])
-def test_run_uv_command_streams_each_line(monkeypatch: pytest.MonkeyPatch, returncode: int) -> None:
+def test_a_failed_workspace_dlthub_names_the_command_to_repeat(subprocess_run: MagicMock) -> None:
+    subprocess_run.side_effect = subprocess.CalledProcessError(returncode=1, cmd=["uv"], stderr=b"not logged in")
+
+    with pytest.raises(UvError) as exc_info:
+        run_workspace_dlthub("/usr/local/bin/uv", Path("/tmp/workspace"), ["login"])
+
+    assert str(exc_info.value) == "Command failed with exit code 1: uv run dlthub login\n\nnot logged in"
+
+
+# what `uv sync` prints when it is not attached to a terminal, trimmed
+UV_SYNC_OUTPUT = """Using CPython 3.13.18
+Creating virtual environment at: .venv
+Resolved 158 packages in 3.79s
+Downloading marimo (48.5MiB)
+Downloading pyarrow (28.6MiB)
+ Downloaded marimo
+ Downloaded pyarrow
+Prepared 105 packages in 38.19s
+Installed 154 packages in 7.92s
+ + anyio==4.16.0
+"""
+
+
+@pytest.mark.parametrize("returncode", [pytest.param(0, id="success"), pytest.param(2, id="failure")])
+def test_run_uv_sync_reports_its_status(monkeypatch: pytest.MonkeyPatch, returncode: int) -> None:
     popen = MagicMock()
-    popen.return_value.stdout.__enter__.return_value = iter(["loading source\n", "1000 rows\n"])
+    popen.return_value.stdout.__enter__.return_value = iter(UV_SYNC_OUTPUT.splitlines(keepends=True))
     popen.return_value.wait.return_value = returncode
     monkeypatch.setattr(uv.subprocess, "Popen", popen)
-    lines: list[str] = []
-
-    def stream() -> None:
-        run_uv_command(
-            "/usr/local/bin/uv",
-            project_dir=Path("/tmp/workspace"),
-            args=["run", "dlthub", "run", "--follow", "load_sample_shop"],
-            stream=True,
-            on_line=lines.append,
-        )
+    statuses: list[str] = []
 
     if returncode:
-        with pytest.raises(UvError):
-            stream()
+        with pytest.raises(UvError) as exc_info:
+            run_uv_sync("/usr/local/bin/uv", Path("/tmp/workspace"), on_status=statuses.append)
+        assert "exit code 2" in str(exc_info.value)
+        assert "Resolved 158 packages" in str(exc_info.value)
     else:
-        stream()
-    assert lines == ["loading source", "1000 rows"]
-    # the child runs without color so the caller can recolor uniformly
-    assert popen.call_args.kwargs["env"]["NO_COLOR"] == "1"
+        run_uv_sync("/usr/local/bin/uv", Path("/tmp/workspace"), on_status=statuses.append)
+
+    assert statuses == [
+        "Using CPython 3.13.18",
+        "Creating virtual environment at: .venv",
+        "Resolved 158 packages in 3.79s",
+        "downloading marimo (48.5MiB)",
+        "downloading marimo (48.5MiB), pyarrow (28.6MiB)",
+        "downloading pyarrow (28.6MiB)",
+        "preparing packages",
+        "Prepared 105 packages in 38.19s",
+        "Installed 154 packages in 7.92s",
+    ]
     assert popen.call_args.kwargs["stderr"] is subprocess.STDOUT
+
+
+@pytest.mark.parametrize(
+    "output, blocked",
+    [
+        pytest.param("[WinError 4551] An Application Control policy has blocked this file", True, id="python"),
+        # the text depends on the language of Windows, the code does not
+        pytest.param("error: Failed to spawn: `python`\n  cause: blockiert (os error 4551)", True, id="uv-localized"),
+        pytest.param("error: Failed to spawn: `python`\n  cause: not found (os error 2)", False, id="other-error"),
+        pytest.param("", False, id="no-output"),
+    ],
+)
+def test_get_app_control_hint(output: str, blocked: bool) -> None:
+    assert get_app_control_hint(output) == (strings.HINT_APP_CONTROL if blocked else None)
 
 
 def test_run_uv_sync_raises_with_the_captured_output(subprocess_run: MagicMock) -> None:

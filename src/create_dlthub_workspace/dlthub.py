@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
-import sysconfig
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import entry_points, version
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,7 +16,7 @@ from packaging.version import Version
 from . import strings
 from .config import ONE_SHOT_TOOLKIT
 from .errors import AgentNotSelectedError, DlthubCommandError, WorkspaceError
-from .uv import format_captured, isolated_project_env
+from .uv import DLTHUB_PYTHON_ARGS, format_captured, get_app_control_hint, isolated_project_env
 
 StepName = Literal["init", "ai init", "toolkit install"]
 
@@ -32,7 +30,7 @@ _GLOBAL_ARGS = ["--non-interactive", "-y"]
 class DlthubStep:
     name: StepName
     args: list[str]
-    """Arguments that follow the `dlthub` executable."""
+    """Arguments of the `dlthub` command."""
     autoselect_agent: bool = False
     """True when dlt picks the coding agent itself."""
 
@@ -73,13 +71,11 @@ def toolkit_step() -> DlthubStep:
     return DlthubStep("toolkit install", [*_GLOBAL_ARGS, "ai", "toolkit", "install", ONE_SHOT_TOOLKIT])
 
 
-def find_dlthub() -> str:
-    """The `dlthub` executable of the dlt installed next to this interpreter."""
-    scripts_dir = sysconfig.get_path("scripts")
-    found = shutil.which("dlthub", path=scripts_dir)
-    if found is None:
-        raise WorkspaceError(strings.ERROR_DLTHUB_NOT_FOUND.format(path=scripts_dir))
-    return found
+def get_dlthub_command() -> list[str]:
+    """Runs the `dlthub` command of the dlt installed next to this interpreter."""
+    if not entry_points(group="console_scripts", name="dlthub"):
+        raise WorkspaceError(strings.ERROR_DLTHUB_NOT_FOUND.format(path=sys.prefix))
+    return [sys.executable, *DLTHUB_PYTHON_ARGS]
 
 
 def build_env(uv_executable: str | None, *, telemetry_off: bool) -> dict[str, str]:
@@ -96,7 +92,7 @@ def build_env(uv_executable: str | None, *, telemetry_off: bool) -> dict[str, st
 
 
 def run_step(
-    dlthub: str, step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool = False
+    dlthub: list[str], step: DlthubStep, project_dir: Path, env: dict[str, str], *, verbose: bool = False
 ) -> tuple[int, str]:
     """Runs `step` in `project_dir` and returns its exit code and output. With `verbose` the output
     goes to the terminal instead."""
@@ -104,10 +100,12 @@ def run_step(
     sys.stderr.flush()
     try:
         completed = subprocess.run(
-            [dlthub, *step.args], cwd=project_dir, env=env, check=False, capture_output=not verbose
+            [*dlthub, *step.args], cwd=project_dir, env=env, check=False, capture_output=not verbose
         )
     except OSError as exc:
-        raise WorkspaceError(strings.ERROR_DLTHUB_FAILED_TO_START.format(cmd=dlthub, reason=exc)) from exc
+        message = strings.ERROR_DLTHUB_FAILED_TO_START.format(cmd=dlthub[0], reason=exc)
+        hint = get_app_control_hint(str(exc))
+        raise WorkspaceError(f"{message}\n\n{hint}" if hint else message) from exc
     return completed.returncode, format_captured(completed.stderr, completed.stdout)
 
 
@@ -117,11 +115,13 @@ def raise_on_failure(step: DlthubStep, returncode: int, output: str, project_dir
     # dlt picks the coding agent before it writes anything, so a failed pick leaves no workspace
     if step.autoselect_agent and not (project_dir / WORKSPACE_MARKER).exists():
         raise AgentNotSelectedError(step.name, returncode, output)
-    raise DlthubCommandError(step.name, returncode, output, hint=get_failure_hint(step))
+    raise DlthubCommandError(step.name, returncode, output, hint=get_failure_hint(step, output))
 
 
-def get_failure_hint(step: DlthubStep) -> str | None:
+def get_failure_hint(step: DlthubStep, output: str) -> str | None:
     """What to do next after `step` failed."""
+    if hint := get_app_control_hint(output):
+        return hint
     if step.name == "toolkit install":
         return strings.HINT_FINISH_TOOLKIT_INSTALL.format(toolkit=ONE_SHOT_TOOLKIT)
     return None

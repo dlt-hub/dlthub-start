@@ -44,7 +44,6 @@ ONE_SHOT_TOOLKIT = "one-shot"
 # marimo is pinned to the `marimo_version` of the notebook's session snapshot: the deployed
 # notebook replays its pre-built outputs only on that version.
 SAMPLE_DEPENDENCIES = (
-    "deltalake>=0.25.1",
     "marimo==0.25.1",
     "anywidget>=0.11.0",
     "pandas",
@@ -53,6 +52,10 @@ SAMPLE_DEPENDENCIES = (
 # Added only when `dlthub init` left them out, so its pins stay: it leaves out dlthub-client for Cortex Code,
 # while the sample needs it with every agent (the `dlthub` commands of the platform and `dlthub_sdk`).
 SAMPLE_MISSING_DEPENDENCIES = ("dlthub-client>=0.33.1",)
+# What the `playground` destination needs. The platform installs this dependency group for the jobs that
+# name it in `require`, `uv sync` skips it.
+SAMPLE_JOB_GROUP = "playground"
+SAMPLE_JOB_DEPENDENCIES = ("deltalake>=0.25.1", "s3fs>=2022.4.0")
 # deltalake 1.6.1 and loro 1.19.0 ship no Windows wheel.
 SAMPLE_UV_CONSTRAINTS = ("deltalake<1.6.1", "loro<1.19.0")
 # Retries for the rate limits of the sample REST API.
