@@ -8,8 +8,6 @@ import pytest
 from create_dlthub_workspace import display, strings
 from create_dlthub_workspace.config import VERSION
 from create_dlthub_workspace.display import (
-    CREATED_TREE,
-    NEXT_STEPS,
     _cd_target,
     copy_to_clipboard,
     print_agent_not_selected,
@@ -19,6 +17,7 @@ from create_dlthub_workspace.display import (
     print_next_steps,
 )
 from create_dlthub_workspace.errors import DlthubCommandError
+from create_dlthub_workspace.samples import SAMPLE_SHOP, SNOWFLAKE_JAFFLE_SHOP, Sample
 from create_dlthub_workspace.scaffold import SCAFFOLDS_DIR
 
 # entries of the created tree that `dlthub init` writes, not the sample code
@@ -31,10 +30,14 @@ def _flat(text: str) -> str:
 
 
 def test_next_steps_list_the_sample_pipeline_commands(render) -> None:
-    _, output = render(lambda: print_next_steps(Path("/tmp/my_workspace"), scaffold="minimal_workspace"))
+    _, output = render(lambda: print_next_steps(Path("/tmp/my_workspace"), sample=SAMPLE_SHOP))
     assert "uv run dlthub run load_sample_shop" in output
     # an instruction-only step with no command
     assert "Edit pipeline.py" in output
+
+    _, output = render(lambda: print_next_steps(Path("/tmp/my_workspace"), sample=SNOWFLAKE_JAFFLE_SHOP))
+    assert "uv run dlthub local run load_jaffle_shop" in output
+    assert "load_sample_shop" not in output
 
 
 def test_agent_prompt_shows_only_the_handoff_prompt(render) -> None:
@@ -42,9 +45,7 @@ def test_agent_prompt_shows_only_the_handoff_prompt(render) -> None:
     skill = ws / ".claude/skills/deploy-run-sample-pipeline"
     prompt = strings.CMD_DEPLOY_RUN_HANDOFF_PROMPT.format(skill="deploy-run-sample-pipeline", skill_path=skill)
 
-    _, output = render(
-        lambda: print_next_steps(ws, scaffold="minimal_workspace", agent_prompt=prompt, prompt_copied=True)
-    )
+    _, output = render(lambda: print_next_steps(ws, sample=SAMPLE_SHOP, agent_prompt=prompt, prompt_copied=True))
     output = _flat(output)
 
     assert "uv run dlthub run load_sample_shop" not in output
@@ -53,18 +54,13 @@ def test_agent_prompt_shows_only_the_handoff_prompt(render) -> None:
     assert "Already copied to your clipboard" in output
 
 
-def test_unknown_scaffold_raises_key_error() -> None:
-    with pytest.raises(KeyError):
-        print_next_steps(Path("/tmp/my_workspace"), scaffold="bogus")
-
-
 def test_cd_step_is_relative_under_cwd_and_omitted_for_cwd(render) -> None:
     project_dir = Path.cwd() / "hello-world"
-    _, output = render(lambda: print_next_steps(project_dir, scaffold="minimal_workspace"))
+    _, output = render(lambda: print_next_steps(project_dir, sample=SAMPLE_SHOP))
     assert "cd hello-world" in output
     assert f"cd {project_dir}" not in output
 
-    _, output = render(lambda: print_next_steps(Path.cwd(), scaffold="minimal_workspace"))
+    _, output = render(lambda: print_next_steps(Path.cwd(), sample=SAMPLE_SHOP))
     assert "cd " not in output
     assert "uv run dlthub run load_sample_shop" in output
 
@@ -95,7 +91,7 @@ def test_cd_target(target: Path, expected: str) -> None:
 def test_finish_setup_steps(render, needs_uv_install: bool, shows_uv_install: bool) -> None:
     _, output = render(
         lambda: print_next_steps(
-            Path("/tmp/my_workspace"), scaffold="minimal_workspace", needs_uv_install=needs_uv_install, needs_deps=True
+            Path("/tmp/my_workspace"), sample=SAMPLE_SHOP, needs_uv_install=needs_uv_install, needs_deps=True
         )
     )
     assert ("curl -LsSf https://astral.sh/uv/install.sh" in output) is shows_uv_install
@@ -126,12 +122,11 @@ def test_print_agent_not_selected_shows_dlts_reason(render) -> None:
     assert "ERROR: Multiple AI coding agents detected: claude, cursor." in output
 
 
-def test_created_tree_lists_the_sample_code_and_what_dlthub_init_writes() -> None:
-    assert set(CREATED_TREE) == set(NEXT_STEPS)
-    for scaffold, entries in CREATED_TREE.items():
-        for entry in entries:
-            name = entry.rstrip("/")
-            assert name in _CREATED_BY_DLTHUB_INIT or (SCAFFOLDS_DIR / scaffold / name).exists(), entry
+@pytest.mark.parametrize("sample", [SAMPLE_SHOP, SNOWFLAKE_JAFFLE_SHOP], ids=lambda sample: sample.scaffold)
+def test_created_tree_lists_the_sample_code_and_what_dlthub_init_writes(sample: Sample) -> None:
+    for entry in sample.created_tree:
+        name = entry.rstrip("/")
+        assert name in _CREATED_BY_DLTHUB_INIT or (SCAFFOLDS_DIR / sample.scaffold / name).exists(), entry
 
 
 def test_banner_shows_the_version_and_beta_tag(render) -> None:

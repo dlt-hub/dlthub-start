@@ -1,0 +1,3 @@
+[destination.warehouse]
+destination_type = "snowflake"
+create_indexes = true  # primary_key / references hints -> PRIMARY KEY / FOREIGN KEY constraints

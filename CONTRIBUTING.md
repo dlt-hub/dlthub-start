@@ -23,24 +23,32 @@ make ci                 # everything CI runs
   them and reads the installed entry skill back from `.dlt/.toolkits`; `project_metadata.py` adds what the sample needs
   to the files that `dlthub init` writes; `scaffold.py` picks the target directory and copies the sample; `uv.py` runs
   uv.
-- `src/create_dlthub_workspace/scaffolds/minimal_workspace/` — the bundled sample code: the pipeline, the deployment
-  module, the onboarding notebook with its marimo session snapshot, and `.scripts/`, which use the `dlthub_sdk`.
+- `src/create_dlthub_workspace/scaffolds/minimal_workspace/` — the default sample: the pipeline, the deployment module,
+  the onboarding notebook with its marimo session snapshot, and `.scripts/`, which use the `dlthub_sdk`.
+- `src/create_dlthub_workspace/scaffolds/snowflake_workspace/` — the sample of `--snowflake`: the jobs, the star schema
+  and the `dev` and `prod` profiles.
+- `src/create_dlthub_workspace/samples.py` — the settings of each sample: its toolkit, coding agents, dependencies and
+  hand-off prompt.
 - `tests/` — fast unit tests. `tests_integration/` — slow end-to-end tests that run the real `dlthub init` of the
   installed dlt, fetch the AI harness and run `uv sync`, each in a scratch home directory.
 
 dlthub-start bundles no workspace files and no skills. `dlthub init` writes `pyproject.toml`, `.gitignore` and `.dlt/`,
 and the AI harness the skills, rules and MCP server of the coding agent, so a change to those belongs in dlt or in
 [dlt-hub/dlthub-ai-harness](https://github.com/dlt-hub/dlthub-ai-harness), not here. What the sample needs on top of
-them lives in the `SAMPLE_*` constants in `config.py`.
+them lives in `samples.py`.
 
-## The sample
+## The samples
 
 - When you change the notebook and re-export its session snapshot
-  (`notebooks/onboarding_success/__marimo__/session/`), move the `marimo==` pin in `SAMPLE_DEPENDENCIES` to the
+  (`notebooks/onboarding_success/__marimo__/session/`), move the `marimo==` pin of `SAMPLE_SHOP` to the
   snapshot's `marimo_version`. The deployed notebook replays its pre-built outputs only on that version, and
   `tests/test_notebook.py` checks they match.
 - `.scripts/` run inside the workspace with `uv run`. Keep them on the `dlthub_sdk` and the `dlthub` CLI; the one-shot
   skill of the AI harness calls them by name.
+- The code of `snowflake_workspace` comes from the example workspace of the dltHub on Snowflake starter. Change it
+  there first, then copy it.
+- `dlthub-snowflake` supports only the dlt minor versions that it was tested with. When a new dlt minor comes out,
+  `--snowflake` fails in `uv sync` until a `dlthub-snowflake` for it is released.
 
 ## Testing toolkit changes
 
@@ -82,7 +90,8 @@ the same dlt.
 ## Hidden testing shortcuts
 
 `--setup-only` and `--scaffold-only` cut the guided setup short and are absent from `--help`. Both skip login, the
-playground connection and the agent hand-off; when dlt cannot pick the agent, both use `claude`. `--setup-only` still
+playground connection and the agent hand-off; when dlt cannot pick the agent, both use `claude`, or `cortex` with
+`--snowflake`. `--setup-only` still
 installs the dependencies; `--scaffold-only` stops before `uv sync`.
 
 ```bash
@@ -146,6 +155,11 @@ into `uv build`, and `make publish` refuses to run without it.
 
 See Releasing in [README.md](README.md). There is no changelog file: write pull request titles as Conventional
 Commits, they are the lines of the release notes.
+
+## Commits
+
+Commit messages are one line, as Conventional Commits, without a body or footers. When you squash-merge a pull request,
+delete the commit messages that GitHub fills in, so only the title stays. See `.claude/rules/git-github.md`.
 
 ## Code style
 

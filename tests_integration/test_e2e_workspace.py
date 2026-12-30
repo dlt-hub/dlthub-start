@@ -1,5 +1,6 @@
 """Run the real CLI: `dlthub init` of the installed dlt, the AI harness and `uv sync`. Needs uv and network."""
 
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import pytest
 
 from create_dlthub_workspace.cli import main
 from create_dlthub_workspace.dlthub import WORKSPACE_MARKER, read_installed_entry_skill
+from create_dlthub_workspace.samples import SAMPLE_SHOP, SNOWFLAKE_JAFFLE_SHOP
 from create_dlthub_workspace.uv import isolated_project_env
 
 from .conftest import HARNESS_LOCATION
@@ -40,7 +42,7 @@ def test_creates_the_workspace_for_each_agent(uv: str, tmp_path: Path, harness_a
     assert (project_dir / WORKSPACE_MARKER).is_file()
     assert (project_dir / "pipeline.py").is_file()
     assert not (project_dir / ".venv").exists()
-    entry_skill = read_installed_entry_skill(project_dir)
+    entry_skill = read_installed_entry_skill(project_dir, SAMPLE_SHOP.toolkit)
     assert entry_skill.agent == agent
     assert (project_dir / entry_skill.path / "SKILL.md").is_file()
     pyproject = tomllib.loads((project_dir / "pyproject.toml").read_text(encoding="utf-8"))
@@ -58,7 +60,7 @@ def test_setup_only_syncs_a_workspace_that_deploys_the_notebook_snapshot(uv: str
     # dlt finds no agent here, so --setup-only sets up the recommended one
     assert main([str(project_dir), "--setup-only", "--no-telemetry"]) == 0
 
-    assert read_installed_entry_skill(project_dir).agent == "claude"
+    assert read_installed_entry_skill(project_dir, SAMPLE_SHOP.toolkit).agent == "claude"
     assert (project_dir / ".venv").is_dir()
     assert (project_dir / "uv.lock").is_file()
     marimo = subprocess.run(
@@ -77,6 +79,42 @@ def test_setup_only_syncs_a_workspace_that_deploys_the_notebook_snapshot(uv: str
     # deploy selects files with the .gitignore rules, which `dlthub init` writes with `__marimo__/`
     ignored = subprocess.run([git, "check-ignore", "-q", SNAPSHOT.as_posix()], cwd=project_dir, check=False)
     assert ignored.returncode == 1
+
+
+@pytest.mark.parametrize("agent", SNOWFLAKE_JAFFLE_SHOP.agents)
+def test_snowflake_workspace_runs_its_jobs_without_dlthub_client(
+    uv: str, tmp_path: Path, harness_args: list[str], capsys, agent: str
+) -> None:
+    project_dir = tmp_path / "ws"
+
+    # no login and no terminal, so the full run ends with the hand-off prompt
+    assert main([str(project_dir), "--snowflake", "--agent", agent, "--no-telemetry", *harness_args]) == 0
+
+    # every skill that the prompt names is installed where it says
+    skills = project_dir / read_installed_entry_skill(project_dir, SNOWFLAKE_JAFFLE_SHOP.toolkit).path.parent
+    prompt = capsys.readouterr().out.split("first ask the user:")[1]
+    assert str(skills) in prompt
+    named = set(re.findall(r"`([a-z]+(?:-[a-z]+)+)`", prompt))
+    assert "admin-init-context-runner" in named
+    assert [name for name in named if not (skills / name / "SKILL.md").is_file()] == []
+
+    lock = tomllib.loads((project_dir / "uv.lock").read_text(encoding="utf-8"))
+    packages = {package["name"] for package in lock["package"]}
+    assert {"dlt", "dlthub", "dlthub-snowflake"} <= packages
+    assert "dlthub-client" not in packages
+
+    for job in ("load_jaffle_shop", "transform_jaffle_shop_cdm"):
+        result = subprocess.run(
+            [uv, "run", "--no-sync", "dlthub", "--non-interactive", "local", "run", job],
+            cwd=project_dir,
+            env=isolated_project_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.usefixtures("no_agent_session")

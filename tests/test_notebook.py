@@ -4,7 +4,7 @@ from pathlib import Path
 
 from packaging.requirements import Requirement
 
-from create_dlthub_workspace.config import SAMPLE_DEPENDENCIES, SAMPLE_GITIGNORE_ADDITIONS, SAMPLE_JOB_GROUP
+from create_dlthub_workspace.samples import SAMPLE_SHOP
 from create_dlthub_workspace.scaffold import SCAFFOLDS_DIR
 
 WORKSPACE = SCAFFOLDS_DIR / "minimal_workspace"
@@ -13,7 +13,7 @@ SNAPSHOT = NOTEBOOK / "__marimo__" / "session" / "onboarding_success.py.json"
 
 
 def _pinned_marimo() -> str:
-    marimo = next(Requirement(spec) for spec in SAMPLE_DEPENDENCIES if Requirement(spec).name == "marimo")
+    marimo = next(Requirement(spec) for spec in SAMPLE_SHOP.dependencies if Requirement(spec).name == "marimo")
     (specifier,) = marimo.specifier
     assert specifier.operator == "=="
     return specifier.version
@@ -35,7 +35,7 @@ def test_snapshot_has_every_cell_of_the_notebook() -> None:
 
 
 def test_snapshot_is_not_ignored_on_deploy() -> None:
-    assert f"!{SNAPSHOT.parent.parent.relative_to(WORKSPACE).as_posix()}/" in SAMPLE_GITIGNORE_ADDITIONS
+    assert f"!{SNAPSHOT.parent.parent.relative_to(WORKSPACE).as_posix()}/" in SAMPLE_SHOP.gitignore_additions
 
 
 def test_deployment_deploys_the_notebook() -> None:
@@ -43,7 +43,8 @@ def test_deployment_deploys_the_notebook() -> None:
 
 
 def test_the_jobs_require_the_job_dependencies() -> None:
-    require = f'{{"dependency_groups": ["{SAMPLE_JOB_GROUP}"]}}'
+    (group,) = SAMPLE_SHOP.dependency_groups
+    require = f'{{"dependency_groups": ["{group}"]}}'
     assert f"require={require}" in (WORKSPACE / "pipeline.py").read_text(encoding="utf-8")
     # in the setup cell: marimo reports other module-level code as an error and drops it on save
     setup = (NOTEBOOK / "onboarding_success.py").read_text(encoding="utf-8").partition("with app.setup:\n")[2]

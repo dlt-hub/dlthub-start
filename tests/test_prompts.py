@@ -3,8 +3,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from create_dlthub_workspace import prompts, strings
-from create_dlthub_workspace.config import AGENTS, RECOMMENDED
 from create_dlthub_workspace.prompts import RECOMMENDED_SUFFIX, _echo_selection, choose_agent, confirm
+from create_dlthub_workspace.samples import SAMPLE_SHOP, SNOWFLAKE_JAFFLE_SHOP, Sample
 
 
 @pytest.fixture
@@ -20,14 +20,36 @@ def test_echo_selection_prints_the_value_with_a_tick(render) -> None:
     assert "●" in output
 
 
-def test_choose_agent_returns_the_selected_agent(select: MagicMock, render) -> None:
-    agent, output = render(choose_agent)
+@pytest.mark.parametrize(
+    "sample, recommended, headline",
+    [
+        pytest.param(
+            SAMPLE_SHOP,
+            "claude",
+            "Claude/Codex/Cursor/Cortex-native dlt pipeline building with dltHub platform",
+            id="default",
+        ),
+        pytest.param(
+            SNOWFLAKE_JAFFLE_SHOP,
+            "cortex",
+            "Cortex/Claude-native dlt pipeline building with dltHub on Snowflake",
+            id="snowflake",
+        ),
+    ],
+)
+def test_choose_agent_offers_the_agents_of_the_sample(
+    select: MagicMock, render, sample: Sample, recommended: str, headline: str
+) -> None:
+    agent, output = render(lambda: choose_agent(sample))
 
-    assert agent == AGENTS[0]
+    assert agent == sample.agents[0]
     options = select.call_args.args[0]
-    assert RECOMMENDED_SUFFIX in next(option for option in options if RECOMMENDED.agent in option)
-    assert select.call_args.kwargs["cursor_index"] == list(AGENTS).index(RECOMMENDED.agent)
-    assert strings.PROMPT_AGENT_LEAD_SETUP in " ".join(output.split())
+    assert len(options) == len(sample.agents)
+    assert [RECOMMENDED_SUFFIX in option for option in options] == [name == recommended for name in sample.agents]
+    assert select.call_args.kwargs["cursor_index"] == sample.agents.index(recommended)
+    output = " ".join(output.split())
+    assert headline in output
+    assert strings.PROMPT_AGENT_LEAD_SETUP in output
 
 
 @pytest.mark.parametrize(
